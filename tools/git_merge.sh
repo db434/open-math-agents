@@ -270,6 +270,11 @@ confirm_head() {  # the head is still the pull request's, and its commit and the
 # right before its push (lead: confirm_paced_refs, or the filtered builder's pinned fetch) and fetches the heads it
 # lacks in one fetch, so this request reads nothing from GitHub now. Every other way out (a merge alone, a hand-off
 # to the dedicated writer) confirms and fetches the head first, as before (ensure_head).
+# (a review without an intake record whose file came with the blob id GitHub names at its head: the same, while the
+# leader reads its group's heads in one read, tools/thin_heads.sh leader_heads_on)
+if [[ -z ${OMA_INTAKE_BLOB:-} && ${OMA_API_BLOB:-} =~ ^[0-9a-f]{40}$ ]] && (( THIN )) && leader_heads_on; then
+  OMA_INTAKE_BLOB=$OMA_API_BLOB; gm_count gmheadleft 1
+fi
 if [[ ${OMA_INTAKE_BLOB:-} =~ ^[0-9a-f]{40}$ && ${OMA_WRITER_SPACING:-} == 1 && -z ${OMA_MERGE_ALONE:-} ]] &&
    [[ $($G cat-file -t "$OMA_INTAKE_BLOB" 2>/dev/null) == blob ]]; then
   HEAD_DEFERRED=1 BLOB=$OMA_INTAKE_BLOB
@@ -422,12 +427,15 @@ landed_in_main() {  # 0 landed, 1 not (a main past MAIN without the tip in its l
 # new review, against 104 merged (20 Dec 18:00-23:20Z: none, 757 merged). The five that were traced all waited on that
 # question: no answer in 150 s (3), after 147 s, after 112 s. merge_alone no longer asks since 19 Dec; a small group
 # would then send the old trees and files of all its heads. But the answer is known: MAIN and every head were read live
-# on GitHub just before (confirm_paced_refs). A private repository holding only those commits gives it: the pack stays
-# the same and nothing is read from GitHub. An alternate head is left out (its objects are sent). A wrong answer cannot
-# land anything: GitHub refuses a pack with missing objects. Sets push_known, more git options for the push; on any doubt
-# it fails and the push asks GitHub as before. OMA_LOCAL_NEGOTIATE=0: always as before.
+# on GitHub just before (confirm_paced_refs keeps them in confirmed: no request file is read again here, its worker may
+# be gone). A file holding that answer gives it: the pack stays the same and nothing is read from GitHub. It names every
+# commit at once, whatever git asked. A repository that answered one question at a time was not enough: git stops asking
+# at the first answer that reaches the tip, so for a group of 28 it named 20 of 29 commits (22 Dec 15:31Z). An older head
+# left out goes whole, a thin one cannot, and the push failed for all. An alternate head is left out (its objects are
+# sent). A wrong answer cannot land anything: GitHub refuses a pack with missing objects. Sets push_known, more git
+# options for the push; on any doubt it fails and the push asks GitHub as before. OMA_LOCAL_NEGOTIATE=0: always as before.
 known_commits() {  # the heads (a merge alone), or none: those of REQS
-  local stage="$PWD/gm-known.git" url request pr head rest
+  local stage="$PWD/gm-known.answer" url request head answer
   local -a known=("$MAIN" "$@")
   push_known=()
   [[ ${OMA_LOCAL_NEGOTIATE:-1} == 1 && $stage =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
@@ -436,18 +444,52 @@ known_commits() {  # the heads (a merge alone), or none: those of REQS
   url=$($G config --get-all remote.origin.url) && [[ $url =~ ^https?://[A-Za-z0-9._:/-]+$ &&
     $($G remote get-url --push --all origin 2>/dev/null) == "$url" ]] || return 1
   ! $G config --get-all remote.origin.pushurl >/dev/null 2>&1 || return 1
+  # (a head that is not here is in no commit of this group, build_group: naming it made the whole answer fail)
   (( $# )) || for request in "${REQS[@]}"; do
     [[ $request != *.alt ]] || continue
-    IFS=$'\t' read -r pr head rest < "$Q/req/$request" && [[ $head =~ ^[0-9a-f]{40}$ ]] || return 1
+    head=${confirmed[$request]:-}; [[ $head =~ ^[0-9a-f]{40}$ ]] || return 1
+    $G --no-lazy-fetch cat-file -e "$head^{commit}" 2>/dev/null || continue
     known+=("$head")
   done
-  rm -rf -- "$stage"
-  git init -q --bare --template= "$stage" 2>/dev/null || return 1
-  # The commits only, as shallow: their trees and parents are not here, and answering does not read them.
-  printf '%s\n' "${known[@]}" > "$stage/shallow" &&
-    printf '%s\n' "${known[@]}" | GIT_NO_LAZY_FETCH=1 $G pack-objects -q --stdout 2>/dev/null |
-      git --git-dir="$stage" index-pack --stdin >/dev/null 2>&1 || return 1
-  push_known=(-c "remote.origin.pushurl=oma-main:" -c "url.$url.insteadOf=oma-main:" -c "url.file://$stage.insteadOf=$url")
+  # Git's protocol v2: what the server can do, then one acknowledgment for each commit.
+  { printf '000eversion 2\n0017object-format=sha1\n0018fetch=wait-for-done\n00000014acknowledgments\n' &&
+      printf '0031ACK %s\n' "${known[@]}" && printf 0000; } > "$stage" || return 1
+  # (git asks at the URL with a slash at its end, and "cat" reads the question it does not answer)
+  answer="sh -c 'cat \"\${0%/}\" && cat > /dev/null'"
+  push_known=(-c "remote.origin.pushurl=oma-main:" -c "url.$url.insteadOf=oma-main:" -c "url.file://$stage.insteadOf=$url"
+    -c "remote.$url.uploadpack=$answer" -c "remote.${url%/}/.uploadpack=$answer")
+  # Asked here once as the push will ask it: git must take every commit named.
+  [[ $(timeout 10 $G "${push_known[@]}" fetch --negotiate-only "--negotiation-tip=$MAIN" "$url" 2>/dev/null | sort) == \
+     "$(printf '%s\n' "${known[@]}" | sort -u)" ]] || { push_known=(); return 1; }
+}
+
+# Before a push with thin heads: is a commit about to be sent that is neither one of the group's own merges nor an
+# alternate head? It is a head other than the one confirmed live for its request, and a thin head cannot be sent. Sets
+# stray to those requests. Fails, with none named, when git cannot list the commits to send (a cut list could miss one)
+# or the chain is not the one gm_results describes.
+stray_heads() {
+  local commits commit parent head request state
+  local -a found=()
+  local -A second=()
+  stray=()
+  commits=$($G --no-lazy-fetch rev-list --ignore-missing --parents "$TIP" --not "$MAIN" "${confirmed[@]}") || return 1
+  while read -r commit parent head; do [[ -z $commit ]] || second[$commit]=${head:--}; done <<< "$commits"
+  while IFS=$'\t' read -r request state commit; do
+    [[ $state == OK ]] || continue
+    head=${second[$commit]:-}; [[ -n $head ]] || return 1
+    [[ $request == *.alt || -z ${second[$head]+x} ]] || found+=("$request")
+  done < gm_results || return 1
+  stray=("${found[@]}")
+}
+
+# These requests are answered and leave the group: "head" for the review of one whose head is not the live one.
+drop_requests() {
+  local r
+  local -a left=()
+  (( $# )) || return 0
+  GROUP_NOTE=head finish_group DEFER "$@"
+  for r in "${REQS[@]}"; do [[ " $* " == *" $r "* ]] || left+=("$r"); done
+  REQS=("${left[@]}")
 }
 
 # The one-by-one merge (v1), used when the group commit hands a request back.
@@ -1018,11 +1060,13 @@ fetch_group() {
     HEADS=(); LOCAL=()
     if (( ${#wants[@]} )); then
       gm_tick gmghfetch
-      timeout -k 5 "$FETCH_TIMEOUT" $G fetch -q --no-tags --depth 1 "--negotiation-tip=$(thin_have)" origin "${wants[@]}" ||
-        { gm_tick gmghfail; return 1; }
+      thin_ask "$FETCH_TIMEOUT" thin_main origin "${wants[@]}" || { gm_tick gmghfail; thin_none=1; return 1; }
       gm_tick gmghgot
     fi
-    thin_heads "$FETCH_TIMEOUT" || transfer_note+=" thin-partial"
+    if ! thin_heads "$FETCH_TIMEOUT"; then
+      transfer_note+=" thin-partial"
+      thin_any || { thin_none=1; return 1; }
+    fi
     transfer_note+=" thin"
     if (( ${#wants[@]} )); then MAIN=$($G rev-parse --verify refs/oma/main); else MAIN=$verified_main; fi
     return
@@ -1139,7 +1183,7 @@ fetch_paced_refs() {
 # same evidence. A failed read cannot turn cached objects into merge decisions.
 confirm_paced_refs() {
   local sha ref i request pr head rest
-  local -A live=()
+  local -A live=() thin_gone=()
   local -a eligible=() moved=()
   # Exit 75 means the second read was already spent on an exact Git v2
   # advertisement. All other failures retain the ordinary Git fallback.
@@ -1154,6 +1198,16 @@ confirm_paced_refs() {
     done < gm_live_refs
   else
     if ! fetch_paced_refs "$FETCH_TIMEOUT"; then
+      # (a pull request whose ref is gone from GitHub goes back alone, also when the others could not be read)
+      if (( ${#thin_gone[@]} )); then
+        for request in "${REQS[@]}"; do
+          ! IFS=$'\t' read -r pr rest 2>/dev/null < "$Q/req/$request" || [[ -z ${thin_gone[refs/pull/$pr/head]+x} ]] || moved+=("$request")
+        done
+        drop_requests "${moved[@]}"
+        for ref in "${group_refs[@]}"; do [[ -n ${thin_gone[$ref]+x} ]] || eligible+=("$ref"); done
+        group_refs=("${eligible[@]}")
+        (( ${#REQS[@]} )) || return 0
+      fi
       confirm_oldest_paced_refs
       return $?
     fi
@@ -1162,26 +1216,30 @@ confirm_paced_refs() {
     # atomic fetch. Check each exact name, count and nonzero object ID.
     local data row
     local -a slots=() lines=()
-    for i in "${!group_refs[@]}"; do slots+=("refs/oma/paced/$i"); done
+    # (a pull request whose ref is gone from GitHub has no slot: it is not live below)
+    for i in "${!group_refs[@]}"; do [[ -n ${thin_gone[${group_refs[i]}]+x} ]] || slots+=("refs/oma/paced/$i"); done
     (( ${#slots[@]} )) || return 1
     data=$($G --no-lazy-fetch show-ref --verify "${slots[@]}") || return 1
     mapfile -t lines <<< "$data"
     (( ${#lines[@]} == ${#slots[@]} )) || return 1
-    for i in "${!group_refs[@]}"; do
+    for i in "${!slots[@]}"; do
       row=${lines[i]}
       sha=${row:0:40}
       [[ $sha =~ ^[0-9a-f]{40}$ && $sha != 0000000000000000000000000000000000000000 &&
-         $row == "$sha refs/oma/paced/$i" ]] || return 1
-      live[${group_refs[i]}]=$sha
+         $row == "$sha ${slots[i]}" ]] || return 1
+      live[${group_refs[${slots[i]##*/}]}]=$sha
     done
   fi
   MAIN=${live[refs/heads/main]:-}
   [[ $MAIN =~ ^[0-9a-f]{40}$ ]] || return 1
+  declare -gA confirmed=()
   for request in "${REQS[@]}"; do
-    IFS=$'\t' read -r pr head rest < "$Q/req/$request" || return 1
     # Alternate heads use independent live evidence immediately before push.
-    if [[ $request == *.alt || ${live[refs/pull/$pr/head]:-} == "$head" ]]; then
+    # (a worker that stopped has removed its file: its request alone goes)
+    if IFS=$'\t' read -r pr head rest 2>/dev/null < "$Q/req/$request" &&
+       [[ $request == *.alt || ${live[refs/pull/$pr/head]:-} == "$head" ]]; then
       eligible+=("$request")
+      [[ $request == *.alt ]] || confirmed[$request]=$head
     else
       moved+=("$request")
     fi
@@ -1223,11 +1281,13 @@ confirm_oldest_paced_refs() {
     live[$ref]=$sha
   done < gm_live_prefix
   [[ -n ${live[refs/heads/main]:-} ]] || return 1
+  declare -gA confirmed=()
   for (( i=0; i<probe; i++ )); do
     r=${REQS[i]}
     IFS=$'\t' read -r pr head rest < "$Q/req/$r" &&
       [[ $pr =~ ^[1-9][0-9]*$ && $head =~ ^[0-9a-f]{40}$ &&
          ${group_refs[i+1]:-} == "refs/pull/$pr/head" && ${live[refs/pull/$pr/head]:-} == "$head" ]] || break
+    confirmed[$r]=$head
   done
   if (( probe > minimum )); then
     if (( i >= minimum )); then recovered=$i; fi
@@ -1298,10 +1358,12 @@ log_individual_fallback() {
 # inside the worker's 1200 s limit: age + gap < 720 s. At a 720 s gap nothing can wait, so nothing is kept (the push
 # gap file decides whether this ever applies). Each request is kept at most once (.rq marker), so a second transport
 # failure hands it back as before.
-request_can_wait() {  # $1: request name, "<epoch ns>.<pr>.<pid>[.handoff]"
+request_can_wait() {  # $1: request name, "<epoch ns>.<pr>.<pid>[.handoff]"; $2 "again": even if
+  # it was kept once or twice before (.rq holds one character for each time after the first)
   local born=${1#.} now
   born=${born:0:10}; now=$(date +%s)
-  [[ $born =~ ^[1-9][0-9]{9}$ && ${gap:-} =~ ^[0-9]+$ && ! -e "$Q/req/.rq.$1" ]] &&
+  [[ $born =~ ^[1-9][0-9]{9}$ && ${gap:-} =~ ^[0-9]+$ &&
+     ( ! -e "$Q/req/.rq.$1" || ( ${2:-} == again && $(stat -c %s "$Q/req/.rq.$1" 2>/dev/null) -lt 2 ) ) ]] &&
     (( now - born + 90 + 10#$gap + $(slot_batch_limit) + 5 + FETCH_TIMEOUT + PUSH_TIMEOUT + 30 + 120 + $(local_main_limit) < 1200 ))
 }
 # Writer spacing: can request $1 wait for the next paced turn? Timed from its worker's whole verdict (.t0, its
@@ -1363,12 +1425,23 @@ log_race_retry() {
     "$(date -u +%H:%M:%S)" "$1" "$slot" "${#REQS[@]}" >> "$log" || :
 }
 
+log_throttle_retry() {
+  local log="${GITHUB_WORKSPACE:-}/merger_out.txt" slot="${PWD##*/work_}"
+  [[ -n ${GITHUB_WORKSPACE:-} && -f $log ]] || return 0
+  printf '%s group push: refused by GitHub (429), asked again (try %s), slot=%s, requests=%d\n' \
+    "$(date -u +%H:%M:%S)" "$1" "$slot" "${#REQS[@]}" >> "$log" || :
+}
+
 # Keep the original file turn when a fresh publication attempt fits inside
 # this worker's deadline. One expired or previously retried row must not
 # discard its peers. Rebuild every retained result on fresh main and heads.
 retry_shared_group() {
-  local reason=$1 r now gap reserved
+  local reason=$1 r now gap reserved again="" twice=0 mark
   local -a keep=() defer=()
+  # Nothing was built or sent: GitHub did not let this group be read. Such a request is kept up to three times, while
+  # its age allows, not once. 22 Dec 16:01Z: main moved twice under one turn (two [site] pushes), GitHub refused both
+  # reads of it, and the second refusal sent 28 finished reviews of 33 back to the queue. MERGER_KEEP_UNREAD=0: once.
+  [[ $reason != live-refs-unavailable || ${MERGER_KEEP_UNREAD:-1} == 0 ]] || again=again
   if [[ -e $GITHUB_WORKSPACE/writer-block-main ]] ||
       ! now=$(date +%s) || ! gap=$(writer_gap_remaining "$now") || [[ ! $gap =~ ^-?[0-9]+$ ]]; then
     finish_group DEFER
@@ -1383,11 +1456,14 @@ retry_shared_group() {
     (( reserved - now <= gap )) || gap=$((reserved - now))
   fi
   for r in "${REQS[@]}"; do
-    if request_can_wait "$r" && : > "$Q/req/.rq.$r"; then keep+=("$r")
+    mark=""; [[ -z $again || ! -e $Q/req/.rq.$r ]] || { mark=x; twice=1; }
+    if request_can_wait "$r" "$again" && printf '%s' "$mark" >> "$Q/req/.rq.$r"; then keep+=("$r")
     else defer+=("$r"); fi
   done
   if (( ${#defer[@]} )); then finish_group DEFER "${defer[@]}"; fi
   log_group_requeue "${#keep[@]}" "$reason"
+  # (the turn is still open: a refusal that comes back at once is not asked again at once)
+  if [[ -n $again ]] && (( twice && ${#keep[@]} )); then sleep "${MERGER_KEEP_PAUSE:-20}"; fi
 }
 
 # The filtered checkout owns the verified merge commits and changed trees. Fetch
@@ -1768,7 +1844,7 @@ lead() {
   local stage="$PWD/gm-filtered.git" transfer_note="" complete_objects=0 individual kept reason push_refused
   local handoff_request gap last wait_s refs_retries=0 push_started=0 push_clean=0
   local refreshed=0 recheck=0 race_retries=0 observed last_observed_main shared_rc reused=0 ordinary_turn=0 early_turn=0 prior_wait
-  local paced=${shared_paced:-0} verified_main mode minimum prefix_tried=0
+  local paced=${shared_paced:-0} verified_main mode minimum prefix_tried=0 thin_none=0 throttle_retries=0 held=0
   local -a group_refs alt_prs
   local leader_slot="${PWD##*/work_}" publish_status
   [[ $leader_slot =~ ^[1-9][0-9]*$ ]] || leader_slot=unknown
@@ -1800,7 +1876,7 @@ lead() {
       # Early turn for a full wave only (shared_turn_ready); a rebuild after a refused push keeps the turn it had
       # (writer_clock_restore gave its window back).
       early_turn=$ordinary_turn
-      (( race_retries || ${#REQS[@]} >= ${MERGER_EARLY_MIN_GROUP:-36} )) || early_turn=0
+      (( race_retries || throttle_retries || ${#REQS[@]} >= ${MERGER_EARLY_MIN_GROUP:-36} )) || early_turn=0
       OMA_ORDINARY_GROUP_TURN=$early_turn writer_pacing_ready || return 0
       # Every admitted ordinary group has its heads confirmed live before the push, whichever worker leads it
       # and whether or not its prefetch survived a deferred turn (a cached head could be a superseded one).
@@ -1854,13 +1930,15 @@ lead() {
       fi
       if ! fetch_group "$verified_main"; then
         # main confirmed only by the API: Git is refusing, so no fetch retries while this group holds the lock
-        if (( live_api )); then
+        # (thin_none: this group's read was refused as often as it could be asked: the requests wait for the next turn)
+        if (( live_api || thin_none )); then
           if [[ ${OMA_WRITER_SPACING:-} == 1 ]]; then retry_shared_group live-refs-unavailable
           else finish_group DEFER; fi
           return 0
         fi
         sleep 5; continue
       fi
+      (( ${#REQS[@]} )) || return 0   # (thin heads: no request of this group has a ref on GitHub any more)
       if [[ ${REQS[*]} == *.pool-* ]]; then
         verify_pooled_additions || { finish_group DEFER; return 0; }
         (( ${#REQS[@]} )) || return 0
@@ -1944,8 +2022,29 @@ lead() {
             fi
           fi
         fi
-        local -a push_known=()
-        if [[ -n ${verified_main:-} ]] && known_commits; then transfer_note+=" negotiate=local"; fi
+        local -a push_known=() stray=()
+        if [[ -n ${verified_main:-} ]] && known_commits; then
+          if (( ${THIN:-0} )) && { ! stray_heads || (( ${#stray[@]} )); }; then
+            # One such head would fail the push for all: its request goes back alone, the others are built again. A check
+            # that fails holds the group the same way. After two more builds nothing is pushed: the others wait for the
+            # next group, and if it is the check that keeps failing, thin heads go off, as the check is for them alone.
+            if (( ${#stray[@]} )); then
+              echo "group push: ${#stray[@]} of ${#REQS[@]} requests held back, their heads are not the ones confirmed live" >&2
+              drop_requests "${stray[@]}"
+            else
+              echo "group push: held, the heads about to be sent could not be checked" >&2
+              (( TRY < 10 && held < 2 )) || thin_off "the heads about to be sent could not be checked"
+            fi
+            (( ${#REQS[@]} )) || return 0
+            if (( TRY < 10 && held < 2 )); then held=$(( held + 1 )); refreshed=1; paced=1; recheck=1; continue; fi
+            retry_shared_group unchecked-heads; return 0
+          fi
+          transfer_note+=" negotiate=local"
+        elif (( ${THIN:-0} )); then
+          # Thin heads can only go out in a push that names them as known: the next group, with whole heads for a while.
+          thin_off "the group's heads could not be named as known"
+          retry_shared_group known-commits; return 0
+        fi
         if OUT=$(OMA_ORDINARY_GROUP_TURN=1 writer_transport_group timeout -k 5 "$PUSH_TIMEOUT" env LC_ALL=C "${push_env[@]}" $G "${push_context[@]}" "${pack_opts[@]}" "${push_known[@]}" -c push.negotiate=true push -q origin "$TIP:refs/heads/main"); then
           transfer_note+=" ordinary-early=${prior_wait}s"
           push_clean=1
@@ -1973,7 +2072,17 @@ lead() {
             *"HTTP 4"[0-9][0-9]*|*"error: 4"[0-9][0-9]*|*"gitmon"*|*"protected branch"*|*"repository rule"*|*"[remote rejected]"*"hook declined"*)
               # 13 Dec: name GitHub's throttling here, on stderr (git_merge.log; stdout is the caller's result), only
               # in the lead's log, so the dispatcher's back-off counts one push once
-              [[ $OUT =~ (HTTP|error:)\ ?429|gitmon ]] && echo "group push throttled by GitHub (HTTP 429)" >&2
+              if [[ $OUT =~ (HTTP|error:)\ ?429|gitmon ]]; then
+                echo "group push throttled by GitHub (HTTP 429)" >&2
+                # 22 Dec: a refusal before GitHub took anything. The window is given back and the group rebuilt on the
+                # live main after a pause, as after a lost race, instead of sending every review of it back to the queue.
+                if (( throttle_retries < ${MERGER_THROTTLE_RETRIES:-3} && TRY < 10 )) && writer_clock_restore; then
+                  throttle_retries=$((throttle_retries + 1)); refreshed=1; paced=1; recheck=1
+                  log_throttle_retry "$throttle_retries"
+                  sleep "$(( throttle_retries * ${MERGER_THROTTLE_PAUSE:-10} ))"
+                  continue
+                fi
+              fi
               finish_group DEFER; return 0 ;;
             124:*|137:*|*"$REFS_FAIL"*|*"RPC failed"*|*"hung up"*|*"disconnect"*|*"timed out"*|*"HTTP 50"[0-9]*)
               if shared_push_landed; then

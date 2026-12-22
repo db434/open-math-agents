@@ -1151,6 +1151,16 @@ catalogue_reset() {
   "$@" -C base rm -r -q --cached --ignore-unmatch -- content/proposals content/physics/problems > /dev/null 2>&1
   rm -rf base/content/proposals base/content/physics/problems
 }
+# Seconds the slot's copy of main from the dispatcher's checkout (same disk, no network) may take: 6, or N (6-40) with
+# .github/merger-local-copy "use N <expiry-unix-second>". 22 Dec 16:38-16:59Z: 84 copies were cut at 6 s while 71 others
+# passed in 1-9 s; main was then asked of GitHub, which refused (429), and 37 of those reviews ended without a verdict.
+local_copy_seconds() {
+  local mode="" n="" until="" rest=""
+  read -r mode n until rest 2>/dev/null < "${GITHUB_WORKSPACE:-}/base/.github/merger-local-copy" || :
+  [[ $mode == use && -z $rest && $n =~ ^[1-9][0-9]?$ && $until =~ ^[1-9][0-9]{9}$ ]] &&
+    (( n >= 6 && n <= 40 && $(date -u +%s) < until )) || n=6
+  printf '%s' "$n"
+}
 local_lint_main() (
   local sha=$1 root=${GITHUB_WORKSPACE:-}
   [[ $root == /* && $sha =~ ^[0-9a-f]{40}$ && -d $root/base/.git &&
@@ -1168,7 +1178,7 @@ local_lint_main() (
     git --no-lazy-fetch -C "$root/base" cat-file -e "$have^{commit}" 2>/dev/null && { found=1; break; }
   done
   (( found )) || exit 4
-  timeout -k 1 6 git -C base fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
+  timeout -k 1 "$(local_copy_seconds)" git -C base fetch -q --no-tags --no-recurse-submodules --no-write-fetch-head \
       --no-auto-maintenance --depth=1 --negotiation-tip="$have" "file://$root/base" "$sha" &&
     git --no-lazy-fetch -C base cat-file -e "$sha^{commit}"
 )
@@ -1224,13 +1234,19 @@ lint_keep_turn() {  # like save_writer_turn below: a retried review keeps its pl
 lint_live_retry() {
   (( ! (lint_main_live && lint_base_ready) )) || return 1
   tick lintlive
-  local keep="" ok=0 fetched=0
+  local keep="" ok=0 fetched=0 t end=$(( SECONDS + ${LINT_LIVE_FETCH_TIMEOUT:-120} ))
   if [[ -f base/$FPATH ]]; then
     cp -- "base/$FPATH" lint-file.tmp || { lint_keep_turn; echo "lint: could not keep a copy of $FPATH: no verdict, retried later" >&2; exit 1; }
     keep=1
   fi
-  if timeout -k 5 "${LINT_LIVE_FETCH_TIMEOUT:-120}" git -C base fetch -q --no-tags --depth 1 origin main 2>/dev/null &&
-     lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}'); then
+  # (a refusal by GitHub comes back within a second: asked up to four times inside the same limit. 22 Dec 13:18-13:21Z:
+  # one refusal each ended 21 of 31 lost reviews)
+  for (( t = 1; ; t++ )); do
+    if timeout -k 5 "$(( end - SECONDS > 1 ? end - SECONDS : 1 ))" git -C base fetch -q --no-tags --depth 1 origin main 2>/dev/null; then t=0; break; fi
+    (( t < 4 && end - SECONDS > t * ${LINT_LIVE_PAUSE:-4} + 10 )) || break
+    sleep "$(( t * ${LINT_LIVE_PAUSE:-4} ))"
+  done
+  if (( t == 0 )) && lint_main=$(git -C base rev-parse --verify 'FETCH_HEAD^{commit}'); then
     fetched=1
     if git -C base checkout -q "$lint_main" -- statements reductions data 2>/dev/null; then
       ok=1
@@ -1332,6 +1348,13 @@ if [ "$VERDICT" = "accepted" ]; then
   fi
   tick "$blob_phase"
   WRITER_ADMISSION=$(writer_admission_mode) || WRITER_ADMISSION=""
+  # The same evidence as an intake record's blob, for the merge step (tools/thin_heads.sh leader_heads_on): the checked
+  # bytes hash to the blob id GitHub gives for this file at this head (gh_checked_file, tools/review_patch.py), or were
+  # read from the head's own tree here. The object is written here, where the group's leader takes it.
+  API_BLOB=""
+  if (( ! intake_checked )); then
+    API_BLOB=$(git -C base hash-object -w --no-filters --stdin < checked.lean 2>/dev/null) && [[ $API_BLOB =~ ^[0-9a-f]{40}$ ]] || API_BLOB=""
+  fi
   # PB3 (.github/merger-publisher use): the slot offers its decision to the sole publisher (tools/publisher_offer.sh)
   # instead of the dedicated writer's admission or git_merge.sh. Absent, off or shadow: today's path (PB1: shadow
   # additionally writes a 'shadow' row).
@@ -1723,7 +1746,7 @@ case "$VERDICT" in
         PR="$PR" HEAD_SHA="$HEAD_SHA" FPATH="$FPATH" MODE="$MODE" OMA_WRITER_READY="$ready" OMA_VERDICT_T0="$T0" \
           OMA_CATALOGUE_PIN="$OMA_CATALOGUE_PIN" \
           OMA_CREDIT_INTENT="$credit_intent" \
-          OMA_INTAKE_BLOB="${INTAKE_BLOB:-}" OMA_INTAKE_FLAG="$PWD/intake-head.flag" \
+          OMA_INTAKE_BLOB="${INTAKE_BLOB:-}" OMA_API_BLOB="${API_BLOB:-}" OMA_INTAKE_FLAG="$PWD/intake-head.flag" \
           OMA_GM_TICKS="$PWD/gm_ticks" TITLE="$(jq -r '.title // ""' pr.json)" bash base/tools/git_merge.sh 2> git_merge.log
       }
       rm -f gm_ticks 2>/dev/null || :

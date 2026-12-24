@@ -12,6 +12,8 @@ import { bioLeaseId, d1Api, d1CreditBatch, D1Refused, isBioLease, type D1Like } 
 import { stageCredit, type CreditWrite, type CreditResult } from "@/lib/creditbatch";
 import { biologyProblem } from "@/lib/biology";
 import { LIST_KEY as ELSEWHERE_KEY, addReport, saveReport, type Cleared, type ElsewhereReport, type Report, type ReportKV } from "@/lib/elsewherestore";
+import { globalCopyAt, renewGlobal } from "@/lib/edgecache";
+import { idSet, NOREPEAT_DAYS, NOREPEAT_OFF_KEY, noRepeatOn, RELEASED_MAX, STALE, type NoRepeat } from "@/lib/norepeat";
 
 /** Coordination desk client. Every call goes through one Postgres function, oma_api, which checks
  * OMA_DB_SECRET server-side (see supabase/migrations/002_api_gate.sql). The Supabase key only
@@ -245,7 +247,7 @@ function edgeCache(): Cache | null {
 
 // Reads shared by every page (no per-problem or per-person argument): also kept in Workers KV, one copy for the whole
 // network, so Supabase answers them about once per time-to-live worldwide instead of once per data centre.
-const GLOBAL_FNS = new Set(["stats", "live", "active_ids", "steps", "steps_compact", "solved", "solved_compact", "leaderboard", "leaderboard2", "calendar", "graveyard"]);
+const GLOBAL_FNS = new Set(["stats", "live", "active_ids", "steps", "steps_compact", "solved", "solved_compact", "leaderboard", "leaderboard2", "calendar", "graveyard", "stale_ids"]);
 // The site-wide event lists (/live, /feed, the desk's pending submissions) are shared too; one problem's history and
 // the feed's older pages (before=) stay per data centre, and so does a kind nobody writes (no KV key per typo).
 const EVENT_KINDS = new Set(["claim", "release", "submit", "accepted", "rejected", "fault", "note", "reduced", "formalized", "shorter"]);
@@ -517,6 +519,38 @@ export async function getLiveMap(scope: DeskScope = "main"): Promise<Map<string,
     console.error(e);
     return new Map();
   }
+}
+
+/** A read of the lists below that failed or was refused (045 not applied): not asked again from this isolate before then. */
+const NOREPEAT_PAUSE_MS = 300_000;
+const noRepeatPaused = new Map<string, number>();
+async function noRepeatRead(fn: "released_by" | "stale_ids", args: Record<string, unknown>, ttl: number, scope: DeskScope): Promise<Set<string> | null> {
+  const k = `${scope}:${fn}`;
+  if ((noRepeatPaused.get(k) ?? 0) > Date.now()) return null;
+  try {
+    return idSet(await api<unknown>(fn, args, ttl, undefined, scope));
+  } catch (e) {
+    noRepeatPaused.set(k, Date.now() + NOREPEAT_PAUSE_MS);
+    console.error(e);
+    return null;
+  }
+}
+/**
+ * What the desk draws after the rest for this handle (lib/norepeat.ts): the problems it released in the last
+ * NOREPEAT_DAYS days (one read on index oma_leases_handle_all, kept 60 s per handle in each data centre) and those many
+ * handles handed back without progress (one read for the whole network, kept 30 minutes). Null, the desk's choice as
+ * before, when it is switched off (DESK_NOREPEAT = "0", or the DESK_KV key NOREPEAT_OFF_KEY) or neither list can be read.
+ */
+export async function getNoRepeat(handle: string, scope: DeskScope = "main"): Promise<NoRepeat | null> {
+  if (!deskOnlineFor(scope) || !noRepeatOn((cfEnv as unknown as { DESK_NOREPEAT?: unknown }).DESK_NOREPEAT)) return null;
+  const off = await kv()?.get(NOREPEAT_OFF_KEY, { type: "text", cacheTtl: 60 }).catch(() => null);
+  if (off !== null && off !== undefined) return null;
+  const [released, stale] = await Promise.all([
+    noRepeatRead("released_by", { handle, days: NOREPEAT_DAYS, limit: RELEASED_MAX }, 60, scope),
+    noRepeatRead("stale_ids", { days: NOREPEAT_DAYS, returns: STALE.returns, handles: STALE.handles }, 1800, scope),
+  ]);
+  if (!released && !stale) return null;
+  return { released: released ?? new Set(), stale: stale ?? new Set() };
 }
 
 /** Biology problems with a pull request reported open lately (lib/deskd1.ts pending_map): handed out last, and named in
@@ -1065,6 +1099,63 @@ export async function getActiveIds(): Promise<Set<string>> {
   const set = new Set(ids);
   ACTIVE = { at: ok ? Date.now() : Date.now() - MERGE_TTL + 30_000, set };
   return set;
+}
+/**
+ * The three merges nearly every problem page, brief, desk and API answer reads (stats, solved list, active ids), made
+ * again before they are past their 5 minutes: one Worker run a minute (worker/entry.ts scheduled) does it for the whole
+ * network once a copy is RENEW_AFTER_MS old. 23 Dec 2026: every copy ran out at the same moment everywhere, and until a
+ * new one was in KV (10 to 40 s) every isolate that needed it built the whole ledger itself, about 275 MB: 6,260
+ * exceededMemory a day, nearly all in those moments. Readers are unchanged: a copy is never used past 5 minutes, and
+ * without a fresh one (this run failed, or KV did) they build it themselves as before. The ledger is read again for it (a
+ * base over a minute old is dropped first), so a renewed copy never carries older data than one a reader makes; an empty
+ * answer of the database or an empty ledger (what they give when they cannot be read) never replaces a copy. Answers the
+ * keys renewed.
+ */
+export const RENEW_AFTER_MS = 90_000;
+export async function renewLedgerMerges(): Promise<string[]> {
+  if (!deskOnline) return [];
+  const at = await Promise.all([STATS_KEY, SOLVED_KEY, ACTIVE_KEY].map(globalCopyAt));
+  if (Date.now() - Math.min(...at) < RENEW_AFTER_MS) return [];
+  // The database's reads first, with their background refreshes: their 1 to 3 s limits also count the seconds the ledger
+  // keeps this isolate busy, and a few reads cut off that way would pause the desk (TRIP_FAILS).
+  for (const read of [activeIdsDb, solvedDb, getStepRows, statsDb]) await read();
+  for (let i = 0; i < 35 && REFRESHING.size; i++) await new Promise((r) => setTimeout(r, 100));
+  // Read again from nothing: after a failed read, what this isolate kept would be merged as if it were new. A list that is
+  // empty or a listed shard that is missing (":-") would lower points or show a solved step as open: the copies stay.
+  const L = await import("@/lib/ledger");
+  BASE = null as typeof BASE;
+  L.releaseLedger();
+  const led = await L.readLedger();
+  if (!led.list.length || led.version.includes(":-") || !(await getStepRows()).length) {
+    console.error({ event: "ledger_merges_kept", entries: led.list.length });
+    L.releaseLedger();
+    return [];
+  }
+  const done: string[] = [];
+  let used: LedgerBase | undefined;
+  // The same merges as getStats, getSolved and getActiveIds (tests/ledger-renew.test.mjs compares them), one after the
+  // other: the copies' texts (5 to 10 MB each) are not all held at once.
+  const renew = async <T, R>(key: string, keep: number, raw: () => Promise<T>, rows: (v: T) => number, merge: (v: T, b: LedgerBase) => T, out: (v: T) => R) => {
+    const ok = await renewGlobal(key, 300, keep, async () => {
+      let read = 0;
+      const r = await withLedger(key, async () => { const v = await raw(); read = rows(v); return v; }, (v, b) => {
+        if (!b.world.entries || !b.solved.length) read = 0;
+        used = b;
+        return merge(v, b);
+      });
+      return { value: out(r.value), ok: r.ok && read > 0 };
+    });
+    if (ok) done.push(key);
+  };
+  await renew(ACTIVE_KEY, 0, activeIdsDb, (s) => s.size, (s, b) => new Set([...s, ...b.world.ids]), (s) => [...s]);
+  await renew(SOLVED_KEY, SOLVED_PAGE_STALE, solvedDb, (l) => l.length, (_v, b) => b.L.mergeSolved(b.solved, b.extra, b.world), compactSolvedList);
+  await renew(STATS_KEY, STATS_PAGE_STALE, statsDb, (s) => s.solved.length, (s, b) => b.L.mergeStats(s, b.extra, b.world), (s) => s);
+  // The isolate goes on answering requests, which need none of this now that the copies are there.
+  if (used && BASE?.value === used) {
+    BASE = null;
+    used.L.releaseLedger();
+  }
+  return done;
 }
 /** The solution of record of one problem or step (database or ledger), or null. */
 export async function getSolution(id: string): Promise<Solved | null> {

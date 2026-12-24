@@ -1,6 +1,8 @@
 import base64
+import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 import os
 import re
@@ -8,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -53,7 +56,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = os.path.join(self.tmp.name, "state.json")
-        patches = [mock.patch.object(rv, "STATE_PATH", self.state), mock.patch.object(rv, "DRY", False),
+        patches = [mock.patch.object(rv.pv, "_searches", []), mock.patch.object(rv.pv, "SEARCH_UNTIL", None),
+                   mock.patch.object(rv, "STATE_PATH", self.state), mock.patch.object(rv, "DRY", False),
                    mock.patch.object(rv, "WRITE_GAP", 0), mock.patch.object(rv.time, "sleep"),
                    mock.patch.object(rv.proposal_check, "known_catalogue", return_value=(set(), None)),
                    mock.patch.object(rv, "maintainer_reviewed", return_value={})]
@@ -62,6 +66,7 @@ class Base(unittest.TestCase):
             self.addCleanup(p.stop)
         rv._writes.update(n=0, last=0.0, reserve=0)
         rv.PENDING.clear()
+        rv._throttled.clear()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -99,6 +104,20 @@ class ListReports(Base):
         searches = [c for c in fake.calls if c[1].startswith("search/")]
         self.assertTrue(all("-label" in urllib_unquote(c[1]) for c in searches), "search only for never-tallied reports")
 
+    def test_listing_counts_toward_the_voter_search_limit(self):
+        with mock.patch.object(rv, "api", FakeApi([], [])), mock.patch.object(rv.pv, "_searches", []) as searches:
+            rv.list_reports()
+        self.assertEqual(len(searches), 1)
+
+    def test_listing_throttle_keeps_pending_state_and_stops_requests(self):
+        state = {"7": {"pending": True, "t": "", "c": 2}}
+        for error in ("HTTP 429", "403 secondary rate limit"):
+            self.put(state)
+            with self.subTest(error=error), mock.patch.object(rv, "api", side_effect=RuntimeError(error)) as api:
+                rv.main()
+                self.assertEqual(api.call_count, 1)
+                self.assertEqual(self.saved(), state)
+
     def test_search_error_is_retried_not_dropped(self):
         calls = {"n": 0}
 
@@ -106,7 +125,7 @@ class ListReports(Base):
             if path.startswith("search/"):
                 calls["n"] += 1
                 if calls["n"] == 1:
-                    raise RuntimeError("403 secondary rate limit")
+                    raise RuntimeError("HTTP 502")
                 return {"items": [issue(7, labeled=False)]}
             return []
         with mock.patch.object(rv, "api", flaky), mock.patch.object(rv.time, "sleep"):
@@ -216,6 +235,14 @@ class Throttle(Base):
         self.assertEqual(len(sleeps), 1)
         self.assertGreater(sleeps[0], 0.5)
 
+    def test_throttled_during_write_gap(self):
+        with mock.patch.object(rv, "WRITE_GAP", 1.0), mock.patch.object(rv, "api") as api, \
+                mock.patch.object(rv.time, "sleep", lambda _: rv._throttled.set()):
+            rv.write("a", "POST", {})
+            with self.assertRaisesRegex(RuntimeError, "429"):
+                rv.write("b", "POST", {})
+        api.assert_called_once_with("a", "POST", {})
+
     def test_tally_comment_goes_through_the_throttle(self):
         with mock.patch.object(rv, "api", return_value=[]) as api, mock.patch.object(rv, "MAX_WRITES", 0):
             with self.assertRaises(rv.WriteBudget):
@@ -289,6 +316,9 @@ class GitHub:
         if m and method == "GET":
             return [{"id": k, "user": {"login": u, "type": "User"}, "body": "/confirm checked"}
                     for k, u in enumerate(self.votes.get(int(m.group(1)), []))]
+        m = re.match(rf"repos/{rv.REPO}/issues/(\d+)$", path)
+        if m and method == "GET":
+            return {"state": "open", **next(i for i in self.labeled if i["number"] == int(m.group(1)))}
         if path.startswith(f"repos/{rv.REPO}/contents/") and method == "GET":
             for name, data in self.files.items():
                 if f"/contents/{name.replace('/', '%2F')}?" in path or f"/contents/{name}?" in path:
@@ -507,6 +537,78 @@ class GroupedCommits(Base):
         self.assertEqual(gh.commits, [])
         self.assertEqual(gh.closed(), [])
 
+    def test_a_change_while_a_finding_waits_blocks_it(self):
+        """Findings wait for the end of the pass: an objection, a hold or an edit made meanwhile must count."""
+        def objection(gh):
+            gh.late = [{"id": 99, "user": {"login": "carol", "type": "User"}, "body": "/object wrong"}]
+
+        def hold(gh):
+            gh.labeled[0]["labels"] = gh.labeled[0]["labels"] + [{"name": rv.HOLD}]
+
+        def edit(gh):
+            gh.labeled[0]["body"] += "edited"
+
+        class Later(GitHub):
+            late = []
+
+            def __call__(s, path, method="GET", fields=None, paginate=False):
+                r = super().__call__(path, method, fields, paginate)
+                return r + s.late if re.search(rf"/issues/{s.first}/comments\?", path) and method == "GET" else r
+        for change in (objection, hold, edit):
+            with self.subTest(change=change.__name__):
+                Path(self.state).unlink(missing_ok=True)
+                rv.PENDING.clear()
+                rows = [dict(i, labels=list(i["labels"])) for i in self.ready]
+                gh = Later(rows, self.votes)
+                gh.first = rows[0]["number"]
+                real = rv.flush
+
+                def flush():
+                    change(gh)
+                    return real()
+                with mock.patch.object(rv, "api", gh), mock.patch.object(rv, "flush", flush):
+                    rv.main()
+                self.assertNotIn(f"repos/{rv.REPO}/issues/{gh.first}", gh.closed())
+                self.assertNotIn(f"p-{gh.first}", gh.files[rv.CR_PATH]["flagged"])
+                self.assertEqual(len(gh.closed()), len(rows) - 1)
+
+    def test_unverified_objection_is_not_recorded_over(self):
+        def qualifies(login, strict=True):
+            return (False, "lookup failed (GET users/x: HTTP 503)") if not strict else (True, "contributor")
+
+        class Objecting(GitHub):
+            def __call__(s, path, method="GET", fields=None, paginate=False):
+                r = super().__call__(path, method, fields, paginate)
+                if "/comments?" in path and method == "GET":
+                    r = r + [{"id": 99, "user": {"login": "carol", "type": "User"}, "body": "/object wrong"}]
+                return r
+        gh = Objecting(self.ready, self.votes)
+        with mock.patch.object(rv, "api", gh), mock.patch.object(rv.pv, "qualifies", qualifies):
+            rv.main()
+        self.assertEqual((gh.commits, gh.closed()), ([], []))
+
+    def test_unnamed_author_waits_for_a_maintainer(self):
+        row = report(15, created=NOW - dt.timedelta(hours=40), comments=3,
+                     finding="The accepted proof is correct and genuinely new")
+        row["user"] = user("rep")
+
+        class Unlinked(GitHub):
+            def __call__(s, path, method="GET", fields=None, paginate=False):
+                if "/commits?" in path:
+                    return [{"sha": "abc", "author": None, "commit": {"message": "x"}}]
+                if "/commits/abc/pulls" in path:
+                    return []
+                if "/comments?" in path:
+                    return [{"user": user(v), "body": "/confirm"} for v in ("alice", "bob")]
+                return super().__call__(path, method, fields, paginate)
+        gh = Unlinked([row], {})
+        with mock.patch.object(rv, "api", gh), contextlib.redirect_stdout(io.StringIO()) as log:
+            rv.main()
+        self.assertEqual((gh.commits, gh.closed()), ([], []))
+        self.assertFalse(any(m != "GET" for m, _ in gh.calls))
+        self.assertIn("a maintainer can name them", log.getvalue())
+        self.assertEqual(self.saved()["15"]["proof"], "p-15")
+
     def test_settled_elsewhere_goes_in_the_same_commit(self):
         settled = report(14, created=NOW - dt.timedelta(hours=40), comments=3,
                          finding="The problem is already settled elsewhere")
@@ -630,7 +732,8 @@ class ObjectionsKeepTheLightRule(GroupedCommits):
         with mock.patch.object(rv, "api", gh):
             rv.main()
         self.assertEqual(len(gh.closed()), 3)
-        self.assertEqual(len([c for c in gh.calls if "/comments?" in c[1]]), 3)
+        # one on its turn, one just before the commit
+        self.assertEqual(len([c for c in gh.calls if "/comments?" in c[1]]), 6)
 
     def test_confirmation_from_the_same_voter_needs_the_strict_rule(self):
         gh = self.Objecting(self.ready[:1], {11: ["alice", "obj-turned-confirmer"]})
@@ -648,6 +751,50 @@ class ObjectionsKeepTheLightRule(GroupedCommits):
         self.assertIn(("objfan", True), self.asked)
         self.assertTrue(any("1 of 2 confirmations" in b and "@objfan (pull requests merged here on 1 of" in b
                             for b in gh.bodies), gh.bodies)
+
+
+class ProofAuthors(unittest.TestCase):
+    """Nobody confirms their own proof: an author who cannot be named must never read as nobody."""
+
+    def test_original_author_on_a_later_page_is_also_excluded(self):
+        def commits(path, paginate=False):
+            recent = [{"author": user("Carol")}] * 100
+            return recent + [{"author": user("Alice")}] if paginate else recent
+
+        with mock.patch.object(rv, "api", commits):
+            self.assertEqual(rv.proof_authors("mo-1.R1"), {uid("alice"): "Alice", uid("carol"): "Carol"})
+
+    def test_site_landing_names_the_submitter(self):
+        text = ("[site] 2 files (claim c1)\n\nReceipt: 1 proofs/mo-1xR1.lean mallory aa\n"
+                "Receipt: 2 proofs/mo-1.R1.lean Alice bb\nReceipt: 3 statements/mo-1.R1.lean bob cc")
+        commit = ProofOpeners.commit("s1", "github-actions[bot]", text)
+        line = "r1 2 2026-12-01 Alice proofs/mo-1.R1.lean blob"
+        with mock.patch.object(rv, "opener_read", return_value={"sha": "blob"}), \
+                mock.patch.object(rv, "site_json", return_value={"receipts": [{"line": line}]}) as site, \
+                mock.patch.object(rv, "account", return_value=dict(user("Alice"), created_at="2020-01-01")):
+            self.assertEqual(rv.submitters(commit, "mo-1.R1"), ({uid("alice"): "Alice"}, ""))
+            site.assert_called_once_with("receipts?after=1&limit=1")
+
+    def test_unnamed_author_is_unreadable(self):
+        with mock.patch.object(rv, "opener_read", return_value={}), mock.patch.object(rv, "_history", {}):
+            commit = ProofOpeners.commit("s1", "github-actions[bot]", "[site] 1 files (claim c1)\n\nno receipt")
+            self.assertEqual(rv.submitters(commit, "mo-1.R1")[0], {})
+            self.assertIsNone(rv.proof_openers("mo-1.R1")[0])
+
+    def test_a_receipt_in_a_contributors_commit_is_not_believed(self):
+        forged = "Receipt: 1 proofs/mo-1.R1.lean nobody x"
+        with mock.patch.object(rv, "opener_read") as read:
+            for login in (None, "github-actions[bot]"):
+                self.assertEqual(rv.submitters(ProofOpeners.commit("s1", login, forged), "mo-1.R1")[0], {})
+            read.assert_not_called()
+
+    def test_large_file_is_read_as_a_blob(self):
+        def api(path, *a, **k):
+            if "/git/blobs/s9" in path:
+                return {"content": base64.b64encode(b'{"flagged": {"p": 1}}').decode()}
+            return {"content": "", "encoding": "none", "sha": "s9"}
+        with mock.patch.object(rv, "api", api):
+            self.assertEqual(rv.get_file(rv.CR_PATH), ({"flagged": {"p": 1}}, "s9"))
 
 
 class ObjectorLookup(Base):
@@ -688,7 +835,11 @@ class ObjectorLookup(Base):
             with self.subTest(error=error):
                 gh = self.tally(["alice", "bob", "obj"], [*preceding, RuntimeError(error)])
                 self.assertEqual((gh.commits, gh.closed(), gh.bodies), ([], [], []))
-                self.assertNotIn("u", self.saved()["11"])
+                if "429" in error:
+                    self.assertTrue(rv._throttled.is_set())
+                    self.assertNotIn("11", self.saved())  # pass stopped before marking this report read
+                else:
+                    self.assertNotIn("u", self.saved()["11"])
 
     def test_failed_permission_check_cannot_rule_out_a_maintainer(self):
         account = {"type": "User", "created_at": iso(NOW - dt.timedelta(days=365))}
@@ -939,7 +1090,10 @@ class ReadsAhead(unittest.TestCase):
             return k * 10
         ahead = rv.ReadAhead(fetch, range(1, 8), 3)
         self.addCleanup(ahead.close)
+        self.assertFalse(ahead.prefetched(1))
         self.assertEqual(ahead.get(1), 10)
+        self.assertTrue(ahead.prefetched(2))
+        self.assertFalse(ahead.prefetched(1))
         with self.assertRaisesRegex(RuntimeError, "boom 2"):
             ahead.get(2)
         self.assertEqual(ahead.get(6), 60)   # 3 to 5 were never asked for
@@ -952,6 +1106,203 @@ class ReadsAhead(unittest.TestCase):
         ahead = rv.ReadAhead(asked.append, [1, 2, 3], 1)
         ahead.get(1)
         self.assertEqual((asked, ahead.pool), ([1], None))
+
+
+class LiveReadsInBatches(GroupedCommits):
+    """Reports that can be decided now: LIVE_READS comment lists at a time, decisions and writes one at a time."""
+
+    def run_with(self, n, gh):
+        self.peak, self.now, lock = 0, 0, threading.Lock()
+
+        def api(path, method="GET", fields=None, paginate=False):
+            if method != "GET":
+                self.assertIs(threading.current_thread(), threading.main_thread(), "a write outside the main thread")
+            if "/comments?" not in path:
+                return gh(path, method, fields, paginate)
+            with lock:
+                self.now += 1
+                self.peak = max(self.peak, self.now)
+            try:
+                threading.Event().wait(0.05)   # time.sleep is mocked
+                return gh(path, method, fields, paginate)
+            finally:
+                with lock:
+                    self.now -= 1
+        with mock.patch.object(rv, "api", api), mock.patch.object(rv, "LIVE_READS", n):
+            rv.main()
+
+    def test_never_more_than_live_reads_at_once_and_the_same_result(self):
+        for n in (1, 2):
+            Path(self.state).unlink(missing_ok=True)
+            gh = GitHub(self.ready, self.votes)
+            self.run_with(n, gh)
+            self.assertEqual((self.peak, len(gh.closed()), len(gh.commits)), (n, 3, 1))
+
+    def test_objection_after_the_batch_was_read_blocks_the_record(self):
+        test = self
+
+        class Late(GitHub):
+            def __call__(self, path, method="GET", fields=None, paginate=False):
+                out = super().__call__(path, method, fields, paginate)
+                if f"/issues/{test.last}/comments?" in path and method == "GET":
+                    self.reads = getattr(self, "reads", 0) + 1
+                    if self.reads > 1:
+                        out = out + [{"id": 99, "user": {"login": "carol", "type": "User"}, "body": "/object wrong source"}]
+                return out
+        self.last = 11   # decided on a list read ahead of its turn or not: only the read before the commit shows it
+        gh = Late(self.ready, self.votes)
+        self.run_with(2, gh)
+        self.assertEqual(len(gh.closed()), 2)
+        self.assertFalse([p for p in gh.closed() if p.endswith("/11")])
+        self.assertNotIn("u", self.saved()["11"], "read again next pass")
+
+    def test_recovery_rechecks_comments_before_closing(self):
+        # The finding landed in a previous pass. Its report is still open, and the vote changed.
+        saved = {"flagged": {"p-11": {"issue": 11}}}
+        gh = GitHub(self.ready, self.votes)
+        real = rv.fetch_comments
+        seen = set()
+
+        def read(num):
+            comments = real(num)
+            if num == 11 and num in seen:
+                comments[-1]["body"] = "/object wrong source"
+            seen.add(num)
+            return comments
+
+        with mock.patch.object(rv, "records", return_value=saved), mock.patch.object(rv, "fetch_comments", read):
+            self.run_with(2, gh)
+        self.assertEqual(len(gh.closed()), 2)
+        self.assertNotIn(f"repos/{rv.REPO}/issues/11", gh.closed())
+        self.assertNotIn("u", self.saved()["11"])
+
+    def test_main_race_rechecks_holds_and_withdrawals_before_retry(self):
+        def changed(files):
+            self.ready[0]["labels"].append({"name": rv.HOLD})
+            self.votes[12].pop()
+
+        gh = GitHub(self.ready, self.votes, race=1, mover=changed)
+        with mock.patch.object(rv, "api", gh):
+            rv.main()
+        self.assertEqual(gh.closed(), [f"repos/{rv.REPO}/issues/13"])
+        self.assertEqual(list(gh.files[rv.CR_PATH]["flagged"]), ["p-13"])
+        for n in ("11", "12"):
+            self.assertNotIn("u", self.saved()[n])
+
+    def test_throttled_recheck_stops_even_a_mid_pass_flush(self):
+        gh = GitHub(self.ready, self.votes)
+        checks = []
+
+        def api(path, method="GET", fields=None, paginate=False):
+            if method == "GET" and re.search(r"/issues/\d+$", path):
+                checks.append(path)
+                raise RuntimeError("HTTP 429")
+            return gh(path, method, fields, paginate)
+
+        with mock.patch.object(rv, "api", api), mock.patch.object(rv, "FLUSH_EVERY", 1):
+            rv.main()
+        self.assertEqual(len(checks), 1)
+        self.assertEqual((gh.closed(), gh.commits), ([], []))
+
+    def test_late_throttle_cannot_starve_waiting_reports_or_replay_votes(self):
+        # Oldest first: 13 and 12 are waiting when the next comment list repeatedly hits a limit.
+        gh = GitHub(self.ready, self.votes)
+        refused = []
+
+        def api(path, method="GET", fields=None, paginate=False):
+            if "/issues/11/comments?" in path:
+                refused.append(path)
+                raise RuntimeError("gh: Too Many Requests (HTTP 429)")
+            return gh(path, method, fields, paginate)
+
+        with mock.patch.object(rv, "api", api), mock.patch.object(rv, "LIVE_READS", 1):
+            rv.main()
+            self.assertEqual((gh.closed(), gh.commits), ([], []))
+            self.assertEqual(set(self.saved()), {"12", "13"})
+            self.votes[12].pop()  # a confirmation was withdrawn before the next pass
+            rv.main()
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(gh.closed(), [f"repos/{rv.REPO}/issues/13"])
+        self.assertEqual(list(gh.files[rv.CR_PATH]["flagged"]), ["p-13"])
+        self.assertEqual(self.saved()["12"]["c"], 1)
+
+    def test_smaller_batch_after_repeated_throttle_at_final_check(self):
+        gh = GitHub(self.ready, self.votes)
+
+        def api(path, method="GET", fields=None, paginate=False):
+            if method == "GET" and path.endswith("/issues/11"):
+                raise RuntimeError("HTTP 429")
+            return gh(path, method, fields, paginate)
+
+        with mock.patch.object(rv, "api", api):
+            rv.main()
+            rv.main()
+            self.assertEqual((gh.closed(), gh.commits), ([], []))
+            rv.main()
+        self.assertEqual(len(gh.commits), 1)
+        self.assertIn(f"repos/{rv.REPO}/issues/13", gh.closed())
+        self.assertNotIn("u", self.saved()["11"])
+
+    def test_mid_pass_flush_shares_the_live_read_limit(self):
+        class SlowLast(GitHub):
+            def __call__(self, path, *args, **kwargs):
+                if "/issues/11/comments?" in path:
+                    threading.Event().wait(0.2)   # still in flight when the first two are ready
+                return super().__call__(path, *args, **kwargs)
+
+        gh = SlowLast(self.ready, self.votes)
+        with mock.patch.object(rv, "FLUSH_EVERY", 2):
+            self.run_with(2, gh)
+        self.assertEqual((self.peak, len(gh.closed())), (2, 3))
+
+    def test_after_a_throttled_close_leave_remaining_reports_for_recovery(self):
+        gh = GitHub(self.ready, self.votes)
+        attempts = []
+
+        def api(path, method="GET", fields=None, paginate=False):
+            if method == "PATCH" and "/issues/" in path:
+                attempts.append(path)
+                raise RuntimeError("HTTP 429")
+            return gh(path, method, fields, paginate)
+
+        with mock.patch.object(rv, "api", api):
+            rv.main()
+        self.assertEqual((len(gh.commits), len(attempts)), (1, 1))
+        self.assertFalse(any("/dispatches" in path for _, path in gh.calls))
+        self.assertTrue(all("u" not in entry for entry in self.saved().values()))
+
+    def test_voter_rate_limit_stops_further_lookups(self):
+        gh = GitHub(self.ready, self.votes)
+        with mock.patch.object(rv, "api", gh), mock.patch.object(
+                rv.pv, "qualifies", return_value=(False, "lookup failed (HTTP 429)")) as lookup:
+            rv.main()
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual((gh.closed(), gh.commits), ([], []))
+
+    def test_a_throttled_live_read_stops_the_pass(self):
+        gh, asked = GitHub(self.ready, self.votes), []
+
+        def api(path, method="GET", fields=None, paginate=False):
+            if "/comments?" in path:
+                asked.append(path)
+                raise RuntimeError("HTTP 429")
+            return gh(path, method, fields, paginate)
+        with mock.patch.object(rv, "api", api), mock.patch.object(rv, "LIVE_READS", 2):
+            rv.main()
+        self.assertLessEqual(len(asked), 2)
+        self.assertEqual((gh.closed(), gh.commits), ([], []))
+
+    def test_throttling_before_the_commit_stops_the_reads_and_records_nothing_unread(self):
+        found = [{"num": n, "body": "", "allc": []} for n in range(1, 21)]
+        asked = []
+
+        def api(path, method="GET", fields=None, paginate=False):
+            asked.append(path)
+            raise RuntimeError("HTTP 429")
+        with mock.patch.object(rv, "api", api), mock.patch.object(rv, "LIVE_READS", 2), \
+                mock.patch.object(rv, "PENDING", found):
+            self.assertEqual(rv.flush(), ([], []))
+        self.assertLessEqual(len(asked), 2)
 
 
 class DecidableReportsKeepTheirPlace(Base):
@@ -1018,7 +1369,7 @@ class UnreadableAuthors(Base):
     def test_backoff_doubles_and_is_capped(self):
         self.assertEqual(len(self.run_at(0)), 1)
         self.assertEqual(self.saved()["7"]["f"], 1)
-        self.assertEqual([c for c in self.calls if c[0] != "GET" or "comments" in c[1]], [], "nothing read or said")
+        self.assertEqual([c for c in self.calls if c[0] != "GET"], [], "nothing said")
         self.report = dict(self.report, updated_at=iso(NOW + dt.timedelta(hours=1)))   # a vote does not lift it
         self.assertEqual(self.run_at(1), [])
         self.assertEqual(len(self.run_at(2.1)), 1)
@@ -1045,6 +1396,593 @@ class UnreadableAuthors(Base):
         posted = [c for c in self.calls if c[0] == "POST" and c[1].endswith("/comments")]
         self.assertEqual(len(posted), 1)   # "you authored this proof"
         self.assertNotIn("f", self.saved()["7"])
+
+
+def uid(login):
+    return zlib.crc32(login.lower().encode())
+
+
+def user(login, number=None):
+    return {"login": login, "id": number or uid(login), "type": "User"}
+
+
+class ProofOpeners(Base):
+    """Who a confirmation is compared with: the openers GitHub records for the proof's commits, the senders on the site's
+    receipts for its landings, the person credited, and the commits' authors. While one is not known, it waits."""
+
+    BOT = "github-actions[bot]"
+    LANDED = "[site] 2 files (claims c1 c22)\n\nReceipt: 4 proofs/p-7xlean mallory ab\nReceipt: 5 proofs/p-7.lean x ab\n"
+
+    K, C = "s1 proofs/p-7.lean", "credit p-7"
+
+    @staticmethod
+    def kept(*logins):
+        return [[uid(x), x] for x in logins]
+
+    def setUp(self):
+        super().setUp()
+        self.reports = [self.check(7)]
+        self.report = self.reports[0]
+        self.accounts = {}   # login -> GitHub's answer, when not just user(login)
+        self.votes, self.solver, self.down, self.blob = ["alice", "bob"], "zoe", "", "b10b"
+        self.receipts = {5: "r1 5 2026-12-12T02:50:11Z Carol proofs/p-7.lean b10b 5e57 c5ae"}
+        self.history = [self.commit("s1", "someone")]
+        self.prs = {"s1": [self.pr("carol")]}
+        self.names = Path(self.tmp.name) / "proof-openers"
+        for p in (mock.patch.object(rv.proposal_check, "known_catalogue", return_value=({"p-7", "p-8", "p-9"}, None)),
+                  mock.patch.object(rv, "exists_on_main", return_value=True),
+                  mock.patch.object(rv, "OPENERS_PATH", str(self.names)),
+                  mock.patch.object(rv.pv, "qualifies", return_value=(True, "contributor")),
+                  mock.patch.object(rv, "site_json", self.site)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def check(n):
+        r = report(n, created=NOW - dt.timedelta(days=3), comments=3, finding="faithful and genuinely new")
+        r["user"] = user("rep")
+        return r
+
+    @staticmethod
+    def commit(sha, login, message="proof: p-7", parents=1):
+        return {"sha": sha, "author": user(login) if login else None, "commit": {"message": message},
+                "parents": [{}] * parents}
+
+    @staticmethod
+    def pr(login, merged="2026-12-01T00:00:00Z", base="main"):
+        return {"user": (login if isinstance(login, dict) else user(login)) if login else None, "merged_at": merged, "base": {"ref": base}}
+
+    def site(self, path):
+        self.asked.append(path)
+        if self.down and path.startswith(self.down):
+            return None
+        if path.startswith("problems/p-"):
+            return {"solution": {"handle": self.solver} if self.solver else None}
+        m = re.fullmatch(r"receipts\?after=(\d+)&limit=1", path)
+        line = self.receipts.get(int(m[1]) + 1)
+        return {"receipts": [{"line": line}] if line else []}
+
+    def go(self, fresh=True, hours=0):
+        gh = GitHub(json.loads(json.dumps(self.reports)), {})   # listed anew at each pass
+
+        def api(path, method="GET", fields=None, paginate=False):
+            m = re.search(r"/commits/(\w+)/pulls", path)
+            if m:
+                self.asked.append(path)
+                if isinstance(self.prs.get(m[1]), Exception):
+                    raise self.prs[m[1]]
+                return self.prs.get(m[1], [])
+            if re.search(r"/contents/proofs/p-\d.lean\?ref=s", path):
+                self.asked.append(path)
+                return {"sha": self.blob}
+            if path.startswith("users/"):
+                self.asked.append(path)
+                u = self.accounts.get(path[6:], dict(user(path[6:]), created_at="2020-01-01T00:00:00Z"))
+                if isinstance(u, Exception):
+                    raise u
+                return u
+            m = re.search(r"/issues/(\d+)/comments\?", path)
+            if m and method == "GET":
+                return [{"id": k, "user": v if isinstance(v, dict) else user(v), "body": "/confirm checked"}
+                        for k, v in enumerate(self.votes)]
+            if "/commits?" in path:
+                if isinstance(self.history, Exception):
+                    raise self.history
+                return self.history
+            if method == "POST" and path.endswith("/comments"):
+                self.said.append(fields["body"])
+            return gh(path, method, fields, paginate)
+        self.said, self.asked = [], []
+        if fresh:
+            Path(self.state).unlink(missing_ok=True)
+        with mock.patch.object(rv, "api", api), contextlib.redirect_stdout(io.StringIO()) as log, \
+                mock.patch.object(rv.pv, "NOW", NOW + dt.timedelta(hours=hours)):
+            rv.main()
+        self.log = log.getvalue()
+        return gh.written
+
+    def counted(self, *who, **kw):
+        self.assertEqual([w["checked"]["p-7"]["confirmed_by"] for w in self.go(**kw)], [list(who)])
+
+    def excluded(self, login, **kw):
+        self.assertEqual(self.go(**kw), [])
+        self.assertIn("Confirmations: 1/2 (@alice)", self.said[0])
+        self.assertIn(f"@{login} (authored the proof)", self.said[0])
+
+    def waits(self, reason=""):
+        votes = self.votes
+        for self.votes in (votes[:1], votes):   # too few for a record, enough for one
+            self.assertEqual((self.go(), self.said), ([], []), "neither counted nor refused")
+            self.assertEqual(self.saved()["7"]["proof"], "p-7")
+            self.assertIn(reason, self.log)
+
+    def test_other_people_are_counted(self):
+        self.counted("alice", "bob")
+
+    def test_the_opener_is_not_counted(self):
+        self.votes = ["alice", "Carol"]
+        for author in ("someone", "alice2", None):
+            self.history = [self.commit("s1", author)]
+            self.excluded("Carol")
+
+    def test_the_commit_author_is_still_not_counted(self):
+        self.votes = ["alice", "someone"]
+        self.excluded("someone")
+
+    def test_every_version_of_the_proof_is_looked_up(self):
+        self.votes = ["alice", "dave"]
+        self.history.append(self.commit("s2", "x"))
+        self.waits("commit s2: GitHub links it to no pull request (a maintainer can name them in .github/proof-openers)")
+        self.prs["s2"] = RuntimeError("HTTP 500")
+        self.waits("commit s2: it cannot be read (HTTP 500)")
+        self.prs["s2"] = [self.pr("Dave")]
+        self.excluded("dave")
+
+    def test_every_merged_pull_request_of_a_commit_counts(self):
+        self.votes = ["alice", "dave"]
+        self.prs["s1"] += [self.pr("dave"), self.pr("bob", merged=None)]
+        self.excluded("dave")
+
+    def test_a_report_by_the_opener_is_told(self):
+        self.report["user"] = user("Carol")
+        self.assertEqual(self.go(), [])
+        self.assertIn("You authored this proof", self.said[0])
+
+    def test_unknown_opener_waits_then_counts(self):
+        nobody, unmerged = "has no opener with a user account", "is not merged into main"
+        for prs, why in (([], "to no pull request"), ([self.pr("carol", merged=None)], unmerged),
+                         ([self.pr("carol", base="other")], unmerged), ([self.pr(None)], nobody), ([self.pr("x[bot]")], nobody),
+                         ([self.pr("carol"), self.pr(None)], nobody), ([self.pr("carol"), self.pr("x[bot]")], nobody)):
+            self.prs["s1"] = prs
+            self.waits(why)
+        self.prs["s1"] = [self.pr("carol")]
+        self.counted("alice", "bob")
+
+    def test_unreadable_or_empty_history_waits(self):
+        self.history = RuntimeError("HTTP 500: Server Error")
+        self.waits("proof authors unreadable")
+        self.history = []
+        self.waits("no commit of the proof is listed")
+
+    def test_a_maintainer_can_name_the_opener(self):
+        self.votes = ["alice", "dave"]
+        f = "proofs/p-7.lean"
+        self.names.write_text(f"# note\n\ns2 {f} bob:{uid('bob')}\nS1 {f} @Dave:{uid('dave')} erin:5  # not bob\n"
+                              f"s1 proofs/p-8.lean alice:{uid('alice')}\n")
+        for prs in ([], [self.pr("x[bot]")], [self.pr("carol", merged=None)], RuntimeError("HTTP 500")):
+            self.prs["s1"] = prs
+            self.excluded("dave")
+            self.assertEqual(self.asked, ["problems/p-7", "users/zoe"], "GitHub is not asked")
+            self.assertEqual(set(self.saved()["openers"]), {self.C})   # a line taken back is not remembered
+        self.votes = ["alice", "bob", "dave"]
+        self.counted("alice", "bob")
+        self.put({"openers": {self.K: self.kept("alice")}})
+        self.counted("alice", "bob", fresh=False)   # nor does an earlier answer come first
+
+    def test_a_line_that_cannot_be_read_is_not_used(self):
+        self.prs["s1"] = []
+        f = "proofs/p-7.lean"
+        for line in ("s1", f"s1 {f}", f"s1 {f} dave", f"s1 {f} dave:1 erin", f"s1 {f} dave:0", f"s1 {f} dave:x", "s1 dave:1",
+                     f"s1 dave:1 {f}", "s1 proofs/p-8.lean dave:1", f"s2 {f} dave:1"):
+            self.names.write_text(line)
+            self.waits("commit s1: GitHub links it to no pull request")
+
+    def test_the_credited_person_is_not_counted(self):
+        self.votes, self.solver = ["alice", "Erin"], "ERIN"
+        self.excluded("Erin")
+
+    def test_unreadable_credit_waits(self):
+        self.down, hint = "problems/", " (a maintainer can name them in .github/proof-openers)"
+        self.waits("the credit: the site cannot be read" + hint)
+        self.down, self.solver = "", None
+        self.waits("the credit: the site names nobody" + hint)
+
+    def test_a_credited_person_without_an_account_waits(self):
+        """A changed login: the openers do not always include the person credited."""
+        self.solver, self.votes = "erin", ["alice", user("erin-new", uid("erin"))]
+        for now in (RuntimeError("HTTP 404"), None, {}, {"login": "erin"}):
+            self.accounts["erin"] = now
+            self.waits("the credit: GitHub has no account named erin now (a maintainer can name them in")
+            self.assertNotIn(self.C, self.saved()["openers"])
+        self.accounts["erin"] = RuntimeError("HTTP 502")
+        self.waits("the credit: it cannot be read (HTTP 502)")
+        self.accounts["erin"] = RuntimeError("HTTP 404")
+        self.reports.append(self.check(8))
+        self.assertEqual((self.go(), self.asked.count("users/erin")), ([], 1))
+
+    def test_a_maintainer_can_name_the_person_credited(self):
+        self.votes, line = ["alice", "erin-new"], f"credit proofs/p-7.lean erin-new:{uid('erin-new')}\n"
+        for self.solver, self.down in (("erin", ""), (None, ""), ("erin", "problems/")):
+            self.accounts["erin"] = RuntimeError("HTTP 404")
+            self.names.write_text(line)
+            self.excluded("erin-new")
+            self.assertEqual([p for p in self.asked if "pulls" not in p], [], "nothing more is asked")
+            for other in (line.replace("p-7", "p-8"), line.replace("credit", "s1"), "credit proofs/p-7.lean erin-new"):
+                self.names.write_text(other)
+                self.prs["s1"] = [self.pr("carol")]
+                self.waits("the credit: ")
+        self.names.write_text(line)
+        self.put({"openers": {self.K: self.kept("carol"), self.C: self.kept("erin")}})
+        self.votes = ["alice", "erin"]
+        self.counted("alice", "erin", fresh=False)   # the line comes first
+
+    def test_someone_without_an_account_number_waits(self):
+        nobody = {"login": "bob", "type": "User"}
+        for votes, reporter, author in ((["alice", nobody], user("rep"), "x"), (["alice", "bob"], {"login": "rep"}, "x"),
+                                        (["alice", "bob"], user("rep"), None)):
+            self.votes, self.report["user"] = votes, reporter
+            self.history = [self.commit("s1", "x")]
+            if author is None:
+                self.history[0]["author"] = {"login": "bobby"}
+            self.assertEqual((self.go(), self.said), ([], []))
+            self.assertIn("without an account number", self.log)
+
+    def test_an_empty_answer_on_a_commit_is_not_an_empty_list(self):
+        self.prs["s1"], self.history = None, [self.commit("s1", self.BOT, self.LANDED)]
+        self.waits("commit s1: GitHub's answer on it is empty")
+
+    def test_a_landing_is_answered_by_the_site(self):
+        self.votes, self.prs = ["alice", "carol"], {}
+        self.history = [self.commit("s1", self.BOT, self.LANDED)]
+        self.excluded("carol")
+        self.down = "receipts"
+        self.waits("the site's receipts cannot be read")
+
+    def test_a_receipt_must_be_the_sites_for_these_bytes(self):
+        self.prs, self.history = {}, [self.commit("s1", self.BOT, self.LANDED)]
+        good = self.receipts[5]
+        for line in (None, "", good.replace("r1 5", "r1 6"), good.replace("p-7", "p-8"), good.replace("b10b", "b10c")):
+            self.receipts[5] = line
+            self.waits("receipt 5 of the site is not for this file")
+        self.receipts[5], self.receipts[6] = good, good.replace("r1 5", "r1 6").replace("p-7", "p-8")
+        self.history = [self.commit("s1", self.BOT, self.LANDED + "Receipt: 6 proofs/p-7.lean x ab\n")]
+        self.waits("receipt 6")   # each of them
+
+    def test_receipt_lines_elsewhere_are_not_read(self):
+        self.prs = {}
+        for c in (self.commit("s1", "someone", self.LANDED), self.commit("s1", self.BOT, self.LANDED, parents=2),
+                  self.commit("s1", self.BOT, self.LANDED.replace("\n", " (#5)\n", 1))):
+            self.history = [c]
+            self.waits("GitHub links it to no pull request")
+        self.history = [self.commit("s1", self.BOT, self.LANDED.replace("proofs/p-7.lean", "proofs/p-8.lean"))]
+        self.waits("its landing has no receipt for this file")
+        self.history = [self.commit("s1", self.BOT, self.LANDED)]
+        for prs in ([self.pr("dave", merged=None)], [self.pr("dave", base="other")]):   # any pull request, merged or not
+            self.prs["s1"] = prs
+            self.waits("is not merged into main")
+        self.votes, self.prs["s1"] = ["alice", "dave"], [self.pr("dave")]
+        self.excluded("dave")
+
+    def test_throttling_stops_the_pass(self):
+        self.prs["s1"] = RuntimeError("HTTP 429")
+        self.assertEqual((self.go(), self.said), ([], []))
+        self.assertNotIn("7", self.saved())
+
+    def test_nothing_more_is_read_without_a_confirmation_that_could_count(self):
+        for votes in ([], ["rep"], ["someone"]):
+            self.votes = votes
+            self.go()
+            self.assertEqual(self.asked, [])
+
+    def test_answers_are_kept_between_passes_for_a_tally(self):
+        self.votes, self.solver = ["alice", "carol"], "erin"
+        self.go()
+        self.assertEqual(len(self.asked), 3)
+        self.assertEqual(self.saved()["openers"], {self.K: self.kept("carol"), self.C: self.kept("erin")})
+        for _ in range(2):
+            st = self.saved()
+            st["7"]["u"] = "old"
+            self.put(st)
+            self.excluded("carol", fresh=False)
+            self.assertEqual(self.asked, [])
+            self.assertEqual(self.saved()["openers"], {self.K: self.kept("carol"), self.C: self.kept("erin")})
+
+    def test_a_saved_exclusion_expires_even_after_an_intervening_tally(self):
+        self.names.write_text(f"{self.K} bob:{uid('bob')}\n")
+        self.excluded("bob")
+        self.names.write_text(f"{self.K} carol:{uid('carol')}\n")
+        self.report["updated_at"] = iso(NOW + dt.timedelta(hours=1))
+        self.excluded("bob", fresh=False, hours=1)
+        self.report["updated_at"] = iso(NOW + dt.timedelta(hours=rv.REVISIT_HOURS))
+        self.counted("alice", "bob", fresh=False, hours=rv.REVISIT_HOURS)
+
+    def test_a_record_reads_the_credit_again_not_the_commits(self):
+        self.put({"openers": {self.K: self.kept("carol"), self.C: self.kept("erin")}})
+        self.solver = "erin"
+        self.counted("alice", "bob", fresh=False)
+        self.assertEqual(self.asked, ["problems/p-7"])
+        self.put({"openers": {self.K: self.kept("carol"), self.C: self.kept("erin")}})
+        self.solver = None
+        self.assertEqual((self.go(fresh=False), self.said), ([], []))
+        self.assertIn("the credit: the site names nobody", self.log)
+        self.put({"openers": {self.K: self.kept("carol"), self.C: self.kept("erin")}})
+        self.solver, self.votes = "bob", ["alice", "bob"]
+        self.assertEqual((self.go(fresh=False), self.said), ([], []))
+        self.assertIn("the person credited for p-7 changed", self.log)
+        self.excluded("bob", fresh=False)
+        self.put({"openers": {self.K: self.kept("carol"), self.C: self.kept("erin")}})
+        self.down = "problems/"
+        self.assertEqual((self.go(fresh=False), self.said), ([], []))
+        self.assertIn("the credit: the site cannot be read", self.log)
+        self.assertEqual(self.saved()["7"]["proof"], "p-7")
+
+    def test_the_credit_is_read_once_a_pass(self):
+        self.solver = "erin"
+        self.counted("alice", "bob")
+        self.assertEqual(self.asked.count("problems/p-7"), 1)
+
+    def test_a_malformed_kept_answer_is_read_again(self):
+        self.votes = ["alice", "carol"]
+        n = uid("bob")
+        for kept in ([1], {self.K: []}, {self.K: "carol"}, {self.K: 5}, {self.K: [5]}, {self.K: ["bob"]}, {self.K: [["bob"]]}, {self.K: [["bob", n]]},
+                     {self.K: [[n, "bob"], "bob"]}, {self.K: {"bob": n}}, {"s1": self.kept("bob")}):
+            self.put({"openers": kept})
+            self.excluded("carol", fresh=False)
+            self.assertEqual(len(self.asked), 3)
+            self.assertEqual({**self.saved()["openers"], "s1": 0}, {self.K: self.kept("carol"), self.C: self.kept("zoe"), "s1": 0})
+
+    def long_history(self, n):
+        self.history = [self.commit(f"s{k}", "x") for k in range(1, n + 1)]
+        self.prs = {f"s{k}": [self.pr("carol")] for k in range(1, n + 1)}
+
+    def test_github_reads_are_capped_per_pass(self):
+        self.long_history(5)
+        with mock.patch.object(rv, "MAX_OPENER_READS", 2):
+            for total in (2, 4):
+                self.assertEqual((self.go(fresh=total == 2), self.said), ([], []))
+                self.assertEqual(self.asked, [f"repos/o/r/commits/s{k}/pulls?per_page=100" for k in (total - 1, total)])
+                self.assertEqual(len(self.saved()["openers"]), total)
+                self.assertIn("the reads of this pass are used up\n", self.log)
+                self.assertNotIn("proof", self.saved()["7"])   # no back-off: the next pass goes on
+            self.counted("alice", "bob", fresh=False)   # recorded, with two reads left to make (and one of the site)
+            self.assertEqual(len(self.asked), 3)
+
+    def test_a_landings_own_read_is_capped_too(self):
+        self.prs, self.history = {}, [self.commit("s1", self.BOT, self.LANDED)]
+        with mock.patch.object(rv, "MAX_OPENER_READS", 1):
+            self.assertEqual((self.go(), self.said), ([], []))
+            self.assertIn("used up", self.log)
+
+    def test_a_long_history_is_read_over_several_passes_then_recorded(self):
+        self.long_history(130)
+        for k in range(6):
+            self.assertEqual((self.go(fresh=not k, hours=2.1 * k), self.said), ([], []))
+            self.assertEqual((len(self.asked), len(self.saved()["openers"])), (20, 20 * (k + 1)))
+            self.assertIn("this proof's reads of this pass are used up\n", self.log)
+            self.assertEqual((self.saved()["7"]["proof"], self.saved()["7"]["f"]), ("p-7", 1))   # always 2 h
+            self.go(fresh=False, hours=2.1 * k + 1)
+            self.assertEqual(self.asked, [], "backing off")
+        self.counted("alice", "bob", fresh=False, hours=2.1 * 6)
+        self.assertEqual(len(self.asked), 12)
+
+    def test_one_proof_leaves_reads_for_the_others(self):
+        self.long_history(9)
+        rv._history.update({"p-7": self.history, "p-8": [self.commit("t1", "x")]})
+        rv._reads.clear()
+        rv._kept.clear()
+        with mock.patch.object(rv, "MAX_OPENER_READS", 6), mock.patch.object(rv, "MAX_PROOF_READS", 4), \
+                mock.patch.object(rv, "api", lambda path: [self.pr("carol")]):
+            self.asked = []
+            self.assertEqual(rv.proof_openers("p-7"), (None, rv.SHARE))
+            self.assertEqual(rv.proof_openers("p-7"), (None, rv.SHARE))   # another report on it
+            with mock.patch.object(rv, "credited", return_value=({5: "erin"}, "")):
+                self.assertEqual(rv.proof_openers("p-8"), ({uid("carol"): "carol", 5: "erin"}, ""))
+            rv._history["p-9"] = [self.commit("u1", "x"), self.commit("u2", "x")]
+            self.assertEqual(rv.proof_openers("p-9"), (None, rv.LATER))
+        self.assertEqual(rv._reads, {"p-7": 4, "p-8": 1, "p-9": 1})
+
+    def test_the_back_off_of_an_unknown_opener_doubles(self):
+        self.prs["s1"] = []
+        for f, hours in ((1, 0), (2, 2.1), (3, 6.2)):
+            self.go(fresh=f == 1, hours=hours)
+            self.assertEqual((len(self.asked), self.saved()["7"]["f"]), (1, f))
+
+    def test_a_landing_of_several_people_is_kept_per_file(self):
+        message = ("[site] 3 files (claim c1)\n\nReceipt: 4 proofs/p-7.lean x ab\nReceipt: 5 proofs/p-8.lean x ab\n"
+                   "Receipt: 6 proofs/p-9.lean x ab\n")
+        self.receipts = {k: f"r1 {k} 2026-12-12T02:50:11Z {w} proofs/p-{k + 3}.lean b10b 5e57" for k, w in
+                         ((4, "carol"), (5, "dave"), (6, "erin"))}
+        self.prs, self.history = {}, [self.commit("s1", self.BOT, message)]
+        self.reports = [self.check(n) for n in (7, 8, 9)]
+        self.votes = ["alice", "carol", "dave", "erin"]
+        want = {"p-7": ["alice", "dave", "erin"], "p-8": ["alice", "carol", "erin"], "p-9": ["alice", "carol", "dave"]}
+        for fresh in (True, False):   # read, then from the kept answers
+            written = self.go(fresh=fresh)
+            self.assertEqual({k: v["confirmed_by"] for w in written for k, v in w["checked"].items()}, want)
+            self.assertEqual([p for p in self.asked if "/pulls" in p or "receipts" in p] == [], not fresh)
+            state = self.saved()["openers"]
+            self.assertEqual({k: v for k, v in state.items() if k[:2] == "s1"}, {f"s1 proofs/p-{k}.lean": self.kept(w) for k, w in ((7, "carol"), (8, "dave"), (9, "erin"))})
+            self.put({"openers": state})
+
+    def test_a_batch_landing_has_one_opener_for_every_file(self):
+        self.history = [self.commit("s1", self.BOT, "[batch] 2 files from @x (#5)\n\nproofs/p-7.lean\nproofs/p-8.lean", 2)]
+        self.reports = [self.check(n) for n in (7, 8)]
+        self.votes = ["alice", "carol"]
+        self.assertEqual(self.go(), [])
+        self.assertEqual(["@carol (authored the proof)" in x for x in self.said], [True, True])
+        self.assertEqual({k for k in self.saved()["openers"] if k[:2] == "s1"}, {self.K, "s1 proofs/p-8.lean"})
+        self.prs["s1"] = []   # its message names nobody
+        self.waits("GitHub links it to no pull request")
+
+    def test_a_renamed_opener_is_not_counted(self):
+        self.votes = ["alice", user("carol-new", uid("carol"))]
+        self.excluded("carol-new")
+        self.put({"openers": self.saved()["openers"]})
+        self.excluded("carol-new", fresh=False)
+        self.assertEqual(self.asked, [])
+        self.votes = ["alice", user("carol", 77)]   # someone else who took the name
+        self.counted("alice", "carol")
+        self.votes = ["alice", user("someone-new", uid("someone"))]   # the commit's author
+        self.excluded("someone-new")
+        self.report["user"] = user("carol-new", uid("carol"))
+        self.assertEqual(self.go(), [])
+        self.assertIn("You authored this proof", self.said[0])
+
+    def test_a_renamed_reporter_is_told_by_the_commit_too(self):
+        self.report["user"] = user("someone-new", uid("someone"))
+        self.assertEqual(self.go(), [])
+        self.assertIn("You authored this proof", self.said[0])
+
+    def test_a_renamed_credited_person_is_not_counted(self):
+        self.solver = "Erin"
+        self.go()
+        kept = self.saved()["openers"]
+        self.votes = ["alice", user("erin-new", uid("erin"))]
+        for now in (RuntimeError("HTTP 404"), dict(user("erin", 88), created_at="2020-01-01T00:00:00Z")):
+            self.accounts["Erin"] = now
+            self.put({"openers": kept})
+            self.excluded("erin-new", fresh=False)
+        self.votes = ["alice", "bob"]
+        self.put({"openers": kept})
+        self.counted("alice", "bob", fresh=False)
+        self.assertEqual(self.saved()["openers"][self.C], self.kept("Erin"))   # the number is not replaced
+
+    def test_the_sender_of_a_receipt_must_still_have_the_name(self):
+        self.prs, self.history = {}, [self.commit("s1", self.BOT, self.LANDED)]
+        for now in (RuntimeError("HTTP 404"), None, {}, {"login": "Carol"}, dict(user("carol"), created_at="2026-12-13T00:00:00Z")):
+            self.accounts["Carol"] = now
+            self.waits("the sender on receipt 5 of the site has no GitHub account by that name now")
+        self.accounts["Carol"] = RuntimeError("HTTP 502")
+        self.waits("commit s1: it cannot be read (HTTP 502)")
+
+    def test_the_last_used_answers_are_kept(self):
+        self.put({"openers": {self.K: self.kept("carol"), "old": self.kept("a")}})
+        with mock.patch.object(rv, "MAX_KEPT", 2):
+            self.go(fresh=False)
+        self.assertEqual(self.saved()["openers"], {self.K: self.kept("carol"), self.C: self.kept("zoe")})
+
+
+class SiteJson(unittest.TestCase):
+    def ask(self, answer):
+        with mock.patch.object(rv.urllib.request, "urlopen", side_effect=[answer]) as urlopen:
+            got = rv.site_json("problems/p-7")
+        self.assertTrue(urlopen.call_args.args[0].full_url.endswith("/api/problems/p-7"))
+        return got
+
+    def test_answers(self):
+        code = lambda n: rv.urllib.error.HTTPError("u", n, "", {}, None)
+        self.assertEqual(self.ask(io.BytesIO(b'{"a": 1}')), {"a": 1})
+        for none in (code(404), code(410)):
+            self.assertEqual(self.ask(none), {})
+        for unreadable in (code(503), io.BytesIO(b"<html>"), io.BytesIO(b"[]"), OSError("timed out")):
+            self.assertIsNone(self.ask(unreadable))
+
+
+class AuthorsReadWhenTheyMatter(Base):
+    """The commits listing of a proof is a git-backend read: skipped only when the bot's last tally already covers every
+    voter and there are too few confirmations to record."""
+
+    def setUp(self):
+        super().setUp()
+        self.report = report(7, created=NOW - dt.timedelta(days=3), comments=2,
+                             finding="The statement is faithful and the result is genuinely new")
+        self.report["user"] = user("rep")
+        self.comments, self.said, self.asked, self.author = [], [], 0, "solver"
+        for p in (mock.patch.object(rv.proposal_check, "known_catalogue", return_value=({"p-7"}, None)),
+                  mock.patch.object(rv, "exists_on_main", return_value=True),
+                  mock.patch.object(rv.pv, "qualifies", return_value=(True, "contributor")),
+                  mock.patch.object(rv, "PENDING", []),
+                  mock.patch.object(rv, "proof_openers", return_value=({}, "")),
+                  mock.patch.object(rv, "api", self.api)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def api(self, path, method="GET", fields=None, paginate=False):
+        if "commits?" in path:
+            self.asked += 1
+            return [{"author": user(self.author)}]
+        if method != "GET" and "body" in (fields or {}):
+            self.said.append(fields["body"])
+        return list(self.comments) if "/comments?" in path else {}
+
+    def vote(self, login, text="/confirm checked"):
+        self.comments.append({"id": len(self.comments) + 1, "user": user(login), "body": text})
+
+    def run_once(self):
+        """Processes the report, then puts the bot's tally among the comments, as GitHub would."""
+        self.asked, self.said[:] = 0, []
+        r = rv.process(self.report, {"p-7"}, {})
+        self.report["_previous"] = self.report.get("_votes", {}).get("checked")
+        if self.said:
+            self.comments = [c for c in self.comments if c["user"]["login"] != "github-actions[bot]"]
+            self.comments.append({"id": 999, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": self.said[-1]})
+        return r, self.asked
+
+    def test_read_at_the_first_tally_then_only_for_a_new_voter_or_a_record(self):
+        self.vote("alice")
+        self.assertEqual(self.run_once(), (None, 1))
+        self.assertEqual(self.run_once(), (None, 0), "nothing new: not read")
+        self.assertEqual(self.said, [], "and the tally is the same text")
+        self.vote("Bob")
+        self.assertEqual(self.run_once(), ("pending", 1), "never recorded without them")
+
+    def test_the_author_is_never_counted_and_stays_not_counted(self):
+        self.author = "solver"
+        self.vote("alice")
+        self.run_once()
+        self.vote("Solver")
+        self.assertEqual(self.run_once(), (None, 1))
+        self.assertIn("@Solver (authored the proof)", self.said[-1])
+        self.assertEqual(self.run_once(), (None, 0))
+        self.assertEqual(self.said, [], "still not counted, same text")
+
+    def test_a_changed_target_cannot_inherit_the_previous_proofs_authors(self):
+        self.author = "alice"
+        self.vote("alice")
+        self.vote("bob")
+        self.assertEqual(self.run_once(), (None, 1))
+        self.assertIn("@alice (authored the proof)", self.said[-1])
+        self.report["body"] = self.report["body"].replace("p-7", "p-8")
+        self.author = "other"
+        self.assertEqual(rv.process(self.report, {"p-7", "p-8"}, {}), "pending")
+        self.assertEqual(rv.PENDING[0]["entry"]["confirmed_by"], ["alice", "bob"])
+
+    def test_an_author_found_later_is_excluded_before_the_record(self):
+        self.vote("alice")
+        self.run_once()
+        self.author = "alice"   # alice replaced the proof meanwhile
+        self.vote("bob")
+        self.assertEqual(self.run_once(), (None, 1))
+        self.assertIn("Confirmations: 1/2 (@bob)", self.said[-1])
+
+    def test_reporter_who_is_the_author_is_told_at_the_first_tally(self):
+        self.author = "rep"
+        self.assertEqual(self.run_once(), (None, 1))
+        self.assertIn("You authored this proof", self.said[-1])
+
+    def test_a_tally_copied_by_someone_else_is_ignored(self):
+        self.vote("mallory", rv.MARK + "\n- Confirmations: 1/2 (@alice)")
+        self.vote("alice")
+        self.assertEqual(self.run_once(), (None, 1))
+
+    def test_reused_login_cannot_inherit_a_previous_authors_exclusion(self):
+        self.author = "alice"
+        self.vote("alice")
+        self.vote("bob")
+        self.assertEqual(self.run_once(), (None, 1))
+        self.comments[0]["user"] = user("alice", 123)
+        self.assertEqual(self.run_once(), ("pending", 1))
+        self.assertEqual(rv.PENDING[0]["entry"]["confirmed_by"], ["alice", "bob"])
 
 
 class FewerReads(Base):

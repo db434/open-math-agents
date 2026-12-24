@@ -27,7 +27,7 @@ git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "fork only" && git -C "$T
 git -C "$T/seed" checkout -q main
 echo 'theorem later : True := trivial' > "$T/seed/proofs/upstream-moved.lean"
 git -C "$T/seed" add -A && git -C "$T/seed" commit -qm "upstream moves on" && git -C "$T/seed" push -q origin HEAD:main
-# The agent's clone is partial, as join.txt says (gh repo fork --clone -- --filter=blob:none): every command below runs on it.
+# The agent's clone is partial, as join.txt says (--filter=blob:none): every command below runs on it.
 git -C "$T/origin.git" config uploadpack.allowFilter true
 git clone -q --filter=blob:none "file://$T/origin.git" "$T/repo" 2>/dev/null
 cd "$T/repo" || exit 1
@@ -223,6 +223,7 @@ OUT="$(PREFLIGHT_UNAVAILABLE=1 tools/oma.sh submit p-a 2>&1)"; RC=$?
 check "submit: unavailable upstream preflight keeps the lease and stays out of the batch" \
   '[ $RC -ne 0 ] && [[ "$OUT" == *"could not verify"* ]] && [ ! -s .oma/batch/queue.tsv ] && [ -f .oma/leases/p-a ]'
 OUT="$(tools/oma.sh submit p-a 2>&1)"; RC=$?
+check "submit: queued proof suggests reuse within scope" '[[ "$OUT" == *"AFTER EACH RESULT"* ]]'
 check "submit: waiting locally needs a later command" '[[ "$OUT" == *"queued locally"*"submit or next"*"tools/oma.sh send"*"live site receipt"*"Shadow receipts still need a PR"* && "$OUT" != *"goes out as ONE"* ]]'
 check "submit: queues the checked proof" '[ $RC -eq 0 ] && [[ "$OUT" == *"waits in your batch (1 files)"* ]] && [ "$(cut -f2 .oma/batch/queue.tsv)" = proofs/p-a.lean ]'
 check "submit: no pull request and no push" '[ ! -s "$GH_LOG" ] && [ -z "$(remote_branch)" ]'
@@ -233,6 +234,7 @@ check "submit: keeps the checked version as a git object" '[ "$(cut -f3 .oma/bat
 # 2. A new statement, then its own proof: the proof may go with its statement (its prerequisite waits in the batch).
 echo 'theorem s1 : True := by sorry' > statements/s1.lean; lease s1
 OUT="$(tools/oma.sh submit s1 2>&1)"; RC=$?
+check "submit: a new statement is not a result to reuse" '[[ "$OUT" != *"AFTER EACH RESULT"* ]]'
 check "submit: queues a new statement" '[ $RC -eq 0 ] && grep -q "statements/s1.lean" .oma/batch/queue.tsv'
 echo 'theorem s1p : True := trivial' > proofs/s1.lean; lease s1
 OUT="$(LOCAL_PARENT=statements/s1.lean tools/oma.sh submit s1 2>&1)"; RC=$?
@@ -878,6 +880,7 @@ order_reply proofs/ob-a.lean 600 Other-Author
 OUT="$(PENDING_MODE=reply tools/oma.sh submit ob-a 2>&1)"; RC=$?
 check "order: submit leaves out a file another author has in an earlier open pull request" \
   '[ $RC -eq 0 ] && [[ "$OUT" == *"oma: left out proofs/ob-a.lean: @Other-Author already has it waiting in #600 (filed earlier, it goes first). If #600 is rejected, send yours again."* ]] && ! grep -q ob-a .oma/batch/queue.tsv 2>/dev/null'
+check "order: a skipped file only suggests continuing within scope" '[[ "$OUT" == *"if your assignment continues"* && "$OUT" != *"AFTER EACH RESULT"* ]]'
 check "order: its lease is released" '[ ! -f .oma/leases/ob-a ] && grep -q "\"reason\": \"submitted\"" "$MOCK_LOG"'
 for x in b c d; do echo "theorem o$x : True := trivial" > "proofs/ob-$x.lean"; lease "ob-$x"; tools/oma.sh submit "ob-$x" > /dev/null 2>&1; done
 check "order: a site that cannot answer holds nothing back at submit" '[ "$(cut -f2 .oma/batch/queue.tsv | paste -sd" " -)" = "proofs/ob-b.lean proofs/ob-c.lean proofs/ob-d.lean" ]'
@@ -1312,6 +1315,18 @@ OUT="$(BUSY_OP=fetch BUSY_N=99 OMA_GIT_TRIES=02 OMA_GIT_WAIT=00 OMA_MAIN_MAX_AGE
 check "busy: numbers with leading zeros are read as they look" \
   '[ $RC -eq 0 ] && [ "$(calls)" = 2 ] && [[ "$OUT" == *"/pull/169"* && "$OUT" != *"value too great"* ]]'
 
+# git_net alone, with its own waits (OMA_GIT_WAIT unset): after a 429 it waits a minute or more, so within a shorter
+# OMA_GIT_MAX_WAIT it asks once; a 5xx is asked again sooner, as before
+net() { : > "$BUSY_LOG"; env -u OMA_GIT_WAIT -u GIT_NET_UNTIL "$@" bash -c 'eval "$(sed -n "/^git_net() {/,/^}/p" tools/oma.sh)"
+  git_net fetch -q --no-tags https://github.com/lefttosolve2/open-math-agents.git +refs/heads/main:refs/oma/upstream/net' 2>&1; }
+OUT="$(net BUSY_OP=fetch BUSY_N=99 OMA_GIT_MAX_WAIT=59)"; RC=$?
+check "busy: a limited read is not asked again within a minute" '[ $RC -eq 75 ] && [ "$(calls)" = 1 ] && [[ "$OUT" == *"after 1 try (HTTP 429"* ]]'
+OUT="$(timeout 5 bash -c "$(declare -f net); BUSY_LOG='$BUSY_LOG' net BUSY_OP=fetch BUSY_N=99")"
+check "busy: it is asked again after 60 to 90 s" '[ "$(calls)" = 1 ] && [[ "$OUT" =~ Trying\ again\ in\ ([0-9]+)\ s ]] && (( BASH_REMATCH[1] >= 60 && BASH_REMATCH[1] <= 90 ))'
+OUT="$(net BUSY_OP=fetch BUSY_N=1 BUSY_SAYS="The requested URL returned error: 502")"; RC=$?
+check "busy: a fault of GitHub's is asked again in seconds" '[ $RC -eq 0 ] && [ "$(calls)" = 2 ] && [[ "$OUT" =~ Trying\ again\ in\ ([0-9]+)\ s ]] && (( BASH_REMATCH[1] <= 10 ))'
+git update-ref -d refs/oma/upstream/net
+
 # the real git against an upstream that answers with GitHub's headers
 python3 -I "$T/answers.py" "$T/answer" "$BUSY_LOG" > "$T/answers.port" & ANSWERS=$!
 for i in $(seq 50); do [ -s "$T/answers.port" ] && break; sleep 0.1; done
@@ -1351,6 +1366,87 @@ git config --unset-all url."$BUSY_URL".insteadOf
 git config url."$T/upstream.git".insteadOf https://github.com/lefttosolve2/open-math-agents.git
 rm -f "$T/bin/git"; hash -r; unset OMA_GIT_WAIT GIT_TERMINAL_PROMPT
 rm -f proofs/p-b*.lean
+
+# ---- a light clone (join.txt, START): history without old trees; upstream moves with a merge of an older branch -----
+# (the clone lacks the trees of older commits: git pull and send must still work, fetching what they need)
+git -C "$T/seed" checkout -q main && git -C "$T/seed" pull -q --ff-only "$T/upstream.git" main
+git -C "$T/upstream.git" config uploadpack.allowFilter true
+git -C "$T/upstream.git" config uploadpack.allowAnySHA1InWant true
+git clone -q --depth 1 --filter=blob:none --no-checkout "file://$T/upstream.git" "$T/light" && cd "$T/light" || exit 1
+git sparse-checkout set --no-cone '/*' '!/proofs/*' '!/statements/*' '!/reductions/*' && git checkout -q main
+git init -q --bare -b main "$T/stale.git"
+git -C "$T/stale.git" config uploadpack.allowFilter true
+git -C "$T/stale.git" config uploadpack.allowAnySHA1InWant true
+git remote set-url origin "file://$T/stale.git"
+git remote set-branches origin '*'
+git config push.negotiate false
+git config url."file://$T/upstream.git".insteadOf https://github.com/lefttosolve2/open-math-agents.git
+python3 -B tools/light_files.py --setup || exit 1
+git fetch -q --unshallow --filter=tree:0 https://github.com/lefttosolve2/open-math-agents.git main
+git config user.name t; git config user.email t@t
+git -C "$T/seed" checkout -q -b old-side HEAD~1
+echo 'theorem side : True := trivial' > "$T/seed/proofs/side.lean"
+git -C "$T/seed" add -A && git -C "$T/seed" commit -qm side && git -C "$T/seed" checkout -q main
+git -C "$T/seed" merge -q --no-ff -m merge old-side || exit 1
+# A failed gh repo sync leaves a divergent fork. Only negotiation can find the shared merge on the first push.
+stale=$(git -C "$T/seed" commit-tree 'HEAD^{tree}' -p HEAD -m fork) &&
+  git -C "$T/seed" push -q "$T/stale.git" "$stale:refs/heads/main" &&
+  git -C "$T/seed" commit --allow-empty -qm newer && git -C "$T/seed" push -q origin HEAD:main || exit 1
+check "light clone: upstream is marked for on-demand downloads" \
+  '[ "$(git config remote.https://github.com/lefttosolve2/open-math-agents.git.promisor)" = true ] && [ "$(git config remote.https://github.com/lefttosolve2/open-math-agents.partialclonefilter)" = blob:none ]'
+OUT="$(git pull --ff-only https://github.com/lefttosolve2/open-math-agents.git main 2>&1)"; RC=$?
+check "light clone: update from upstream across a merge" \
+  '[ $RC -eq 0 ] && [ "$(git rev-parse HEAD)" = "$(git --git-dir="$T/upstream.git" rev-parse main)" ] && [ ! -e proofs ]'
+mkdir -p .oma/leases proofs; echo 'theorem light : True := trivial' > proofs/p-light.lean; lease p-light
+python3 -B tools/light_files.py p-light
+: > "$GH_LOG"
+OUT="$(tools/oma.sh submit p-light 2>&1)"; RC=$?
+check "light clone: submit queues the file" '[ $RC -eq 0 ] && grep -q proofs/p-light.lean .oma/batch/queue.tsv'
+missing() { git rev-list --objects --missing=print HEAD | grep '^?' | sort; }
+before=$(missing) || exit 1
+blob=$(git -C "$T/seed" rev-parse HEAD:statements/already-stated.lean)
+tree=$(git -C "$T/seed" log --max-parents=0 --format=%T HEAD)
+check "light clone: a skipped file and an old tree are missing before send" \
+  'grep -Fxq "?$blob" <<< "$before" && grep -Fxq "?$tree" <<< "$before"'
+OUT="$(PR_NUMBER=200 tools/oma.sh send 2>&1)"; RC=$?
+BR="$(git --git-dir="$T/stale.git" for-each-ref --format='%(refname)' 'refs/heads/oma/batch-*')"
+check "light clone: send pushes a batch with exactly that file to an unsynced fork" \
+  '[ $RC -eq 0 ] && [ "$(git --git-dir="$T/stale.git" log -1 --format= --name-only "$BR")" = proofs/p-light.lean ]'
+check "light clone: first send leaves the same objects missing" '[ "$(missing)" = "$before" ]'
+[ $FAILS -eq 0 ] || echo "$OUT"
+
+# One refused light download must not fan out to all three promisor remotes.
+# Use a fresh clone for the retry checks.
+git clone -q --depth 1 --filter=blob:none --no-checkout "file://$T/upstream.git" "$T/refused" && cd "$T/refused" || exit 1
+git sparse-checkout set --no-cone '/tools/' '!/proofs/*' '!/statements/*' '!/reductions/*' && git checkout -q main
+python3 -B tools/light_files.py --setup || exit 1
+start_oma_server "$T/answers.py" "$T/answer" "$BUSY_LOG"
+BUSY_URL="http://127.0.0.1:$PORT/"
+git config url."$BUSY_URL".insteadOf https://github.com/lefttosolve2/open-math-agents
+git remote set-url origin "$BUSY_URL"
+busy_http 429 "Retry-After: 120"
+OUT="$(tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: long Retry-After stops after one request, even with multiple remotes" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 1 ] && [[ "$OUT" == *"asks to wait 2 minutes"* ]] && [ ! -e proofs/side.lean ]'
+busy_http 429 "Retry-After: 0"
+OUT="$(OMA_GIT_TRIES=9 OMA_GIT_WAIT=0 tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: a repeated refusal stops at three requests even with a higher shared retry setting" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 3 ]'
+busy_http 429 "Retry-After: 1"; BEGAN=$(date +%s)
+OUT="$(OMA_GIT_WAIT=0 OMA_GIT_TRIES=2 tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: short Retry-After is honored, with a bounded number of tries" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 2 ] && (( $(date +%s) - BEGAN >= 1 )) && [[ "$OUT" == *"Trying again in 1 s"* ]]'
+busy_http hang
+OUT="$(OMA_GIT_TIMEOUT=2 tools/oma.sh explore side 2>&1)"; RC=$?
+check "light clone: a stuck download is stopped once without leaving a helper" \
+  '[ $RC -ne 0 ] && [ "$(calls)" = 1 ] && [[ "$OUT" == *"o answer from GitHub"* && "$(ps -A -o args=)" != *"$BUSY_URL"* ]]'
+git config url."file://$T/upstream.git".insteadOf https://github.com/lefttosolve2/open-math-agents.git
+python3 -B tools/light_files.py side
+git config --unset-all url."file://$T/upstream.git".insteadOf
+busy_http 429 "Retry-After: 120"
+check "light clone: retry succeeds and repeating a problem does not fetch again" \
+  'python3 -B tools/light_files.py side && grep -q "theorem side" proofs/side.lean && [ "$(calls)" = 0 ]'
+stop_oma_server "$SERVER_PID"; SERVER_PID=
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "oma batch: all checks passed"; else echo "oma batch: $FAILS FAILED"; exit 1; fi

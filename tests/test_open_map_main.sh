@@ -29,7 +29,7 @@ case " \$* " in *" fetch "*"refs/heads/main:refs/batch/main"*)
   echo "\$*" >> "$T/mainfetch"
   n=\$(cat "$T/mainfail" 2>/dev/null || echo 0)
   if [[ \$n == -1 ]]; then echo "fatal: RPC failed (test)" >&2; exit 128; fi
-  if (( n > 0 )); then echo \$(( n - 1 )) > "$T/mainfail"; echo "fatal: RPC failed (test)" >&2; exit 128; fi ;;
+  if (( n > 0 )); then echo \$(( n - 1 )) > "$T/mainfail"; echo "\${MAINSAYS:-fatal: RPC failed (test)}" >&2; exit 128; fi ;;
 *" ls-remote "*"refs/pull/*/head"*|*" fetch "*"refs/pull/"*) [[ ! -e "$T/lsfail" ]] || { echo "fatal: Operation timed out (test)" >&2; exit 128; } ;;
 esac
 exec $REALGIT "\$@"
@@ -38,9 +38,13 @@ printf '#!/usr/bin/env bash\necho "$1" >> "%s"\n' "$T/slept" > "$T/bin/sleep"
 chmod +x "$T/bin/git" "$T/bin/sleep"; export PATH="$T/bin:$PATH"
 source "$here/tools/batch_lib.sh"
 mainfetches() { [[ -f $T/mainfetch ]] && wc -l < "$T/mainfetch" || echo 0; }
+slept_in() {  # <the least of each pause> <the most>: as many pauses, each within its bounds
+  awk -v lo="$1" -v hi="$2" 'BEGIN { n = split(lo, a); split(hi, b) } $1 < a[NR] || $1 > b[NR] { bad = 1 } END { exit bad || NR != n }' "$T/slept" 2>/dev/null
+}
 reset() { rm -f "$T/mainfetch" "$T/slept" "$T/mainfail"; [[ -z ${1:-} ]] || echo "$1" > "$T/mainfail"; }
 files() { cut -f1,2 "$1" | sort | tr '\n' ' '; }
 map() { WS=$1 BATCH_MAP_KEEP=$1.keep build_open_paths "$T/q" "$2" 2> "$2.log"; }
+export MAINSAYS=""
 
 # origin: main (README), #101's head on main (proofs/a.lean)
 $REALGIT init -q -b main "$T/src"; ( cd "$T/src"; echo a > README; $REALGIT add -A; $REALGIT commit -qm base
@@ -58,15 +62,21 @@ reset; map "$T/ws" "$T/m1" || fail "1: map failed: $(cat "$T/m1.log")"
   fail "1: the fetch of main: $(cat "$T/mainfetch")"
 m1=$($REALGIT -C "$T/ws" rev-parse refs/batch/main)
 
-# 2. failing twice, then fetched: 3 tries, pauses 10 then 20 s (BATCH_MAP_RETRY_SLEEP doubled), from refs/batch/main too
+# 2. failing twice, then fetched: 3 tries, pauses of 10 to 15 then 20 to 30 s (BATCH_MAP_RETRY_SLEEP doubled, git_wait), from refs/batch/main too
 reset 2; BATCH_MAP_RETRY_SLEEP=10 map "$T/ws" "$T/m2" || fail "2: map failed: $(cat "$T/m2.log")"
 [[ $(mainfetches) == 3 ]] || fail "2: $(mainfetches) fetches of main, want 3"
-[[ $(tr '\n' ' ' < "$T/slept" 2>/dev/null) == "10 20 " ]] || fail "2: pauses: $(cat "$T/slept" 2>/dev/null)"
+slept_in "10 20" "15 30" || fail "2: pauses: $(cat "$T/slept" 2>/dev/null)"
 grep -q -- '--negotiation-tip=refs/batch/main --negotiation-tip=HEAD' "$T/mainfetch" || fail "2: negotiation tips: $(head -1 "$T/mainfetch")"
 [[ $(files "$T/m2") == "proofs/a.lean	101 " ]] || fail "2: map: $(files "$T/m2")"
-# (BATCH_MAP_MAIN_TRIES: 5 tries, 4 pauses, capped at 300 s)
+# (refused, HTTP 429: asked once more, a minute later at least; refused again: read on the main here)
+r429="fatal: unable to access 'x': The requested URL returned error: 429"
+reset 1; BATCH_MAP_RETRY_SLEEP=10 MAINSAYS=$r429 map "$T/ws" "$T/m2r" || fail "2r: map failed: $(cat "$T/m2r.log")"
+[[ $(mainfetches) == 2 ]] && slept_in 60 90 || fail "2r: $(mainfetches) fetches of main, pauses: $(cat "$T/slept" 2>/dev/null)"
+reset 9; BATCH_MAP_RETRY_SLEEP=10 MAINSAYS=$r429 map "$T/ws" "$T/m2s" || fail "2s: map failed: $(cat "$T/m2s.log")"
+[[ $(mainfetches) == 2 ]] && slept_in 60 90 && grep -q "main could not be fetched (2 tries): read on main as already fetched here (${m1:0:12}" "$T/m2s.log" || fail "2s: $(mainfetches) fetches of main: $(cat "$T/m2s.log")"
+# (BATCH_MAP_MAIN_TRIES: 5 tries, 4 pauses, 240 s and up to half more at most)
 reset 4; BATCH_MAP_MAIN_TRIES=5 BATCH_MAP_RETRY_SLEEP=100 map "$T/ws" "$T/m2b" || fail "2b: map failed"
-[[ $(mainfetches) == 5 && $(tr '\n' ' ' < "$T/slept") == "100 200 300 300 " ]] || fail "2b: $(mainfetches) fetches, pauses $(tr '\n' ' ' < "$T/slept")"
+[[ $(mainfetches) == 5 ]] && slept_in "100 200 240 240" "150 300 360 360" || fail "2b: $(mainfetches) fetches, pauses $(tr '\n' ' ' < "$T/slept")"
 
 # 3. main moves on (proofs/m.lean lands) and #101 is pushed again onto it with proofs/b.lean; main never fetched now: the
 # map read on main as already here (refs/batch/main unchanged), a line saying so. #101 contains that main: whether what it
@@ -206,9 +216,24 @@ if SITE_TREE_TRIES=2 SITE_TREE_RETRY_SECONDS=0 with_files "$m1" 0 2>/dev/null; t
 [[ $(tr '\n' ' ' < "$T/slept") == "0 " ]] || fail "5: SITE_TREE_TRIES 2: pauses $(tr '\n' ' ' < "$T/slept")"
 ls "$BC"/index.* > /dev/null 2>&1 && fail "5: an index left behind"
 
-# 5b. LAND_TREE=1 (a landing's commit) in a blob-less clone whose main has files it never fetched: the same tree, nothing
-# fetched from origin, for tools/site_batch.sh and tools/batch_pr.sh; without it, main's files are fetched. A landed file
-# whose blob is nowhere: no tree. main_tips: refs/batch/main and HEAD, each only when here
+# 5a. checkout_tip (tools/site_batch.sh): the tip's checkout refused twice, then done, pauses 10 and 20 s; refused every
+# try: 1, after SITE_TREE_TRIES tries
+eval "$(sed -n '/^checkout_tip() {/,/^}/p' "$here/tools/site_batch.sh")"
+declare -F checkout_tip > /dev/null || fail "5a: checkout_tip not found"
+rm -rf "$T/w5a"; $REALGIT clone -q "$T/origin.git" "$T/w5a"; TIP=$($REALGIT -C "$T/w5a" rev-parse HEAD)
+G5=("${G[@]}"); G=(git -C "$T/w5a"); sed 's/ write-tree / checkout /' "$T/bin/git" > "$T/bin/git.new"; cp "$T/bin/git" "$T/git.5"
+chmod +x "$T/bin/git.new"; mv "$T/bin/git.new" "$T/bin/git"; rm -f "$T/slept"; echo 2 > "$T/wtfail"
+checkout_tip 2> "$T/ct.log" || fail "5a: not checked out after 2 refusals: $(cat "$T/ct.log")"
+[[ $(tr '\n' ' ' < "$T/slept") == "10 20 " ]] || fail "5a: pauses $(tr '\n' ' ' < "$T/slept" 2>/dev/null)"
+grep -q "could not be checked out: try 2 of 3 in 10 s" "$T/ct.log" || fail "5a: log: $(cat "$T/ct.log")"
+rm -f "$T/slept"; echo -1 > "$T/wtfail"
+if SITE_TREE_RETRY_SECONDS=0 checkout_tip 2>/dev/null; then fail "5a: 0 when every checkout is refused"; fi
+[[ $(tr '\n' ' ' < "$T/slept") == "0 0 " ]] || fail "5a: every try refused: pauses $(tr '\n' ' ' < "$T/slept")"
+mv "$T/git.5" "$T/bin/git"; G=("${G5[@]}")
+
+# 5b. A blob-less clone whose main has files it never fetched: the same tree, nothing fetched from origin, always in
+# tools/site_batch.sh (a check's tree too, 23 Dec), with LAND_TREE=1 (a landing's commit) in tools/batch_pr.sh; without
+# it there, main's files are fetched. A file whose blob is nowhere: no tree. main_tips: refs/batch/main and HEAD, each only when here
 rm -f "$T/wtfail"; export PATH=${PATH#"$T/bin:"}
 o5=$T/o5.git; git init -q --bare -b main "$o5"; git -C "$o5" config uploadpack.allowFilter true; git -C "$o5" config uploadpack.allowAnySHA1InWant true
 git init -q -b main "$T/s5"; mkdir "$T/s5/proofs"; for k in 1 2 3 4 5; do echo "main $k" > "$T/s5/proofs/m$k.lean"; done
@@ -224,7 +249,8 @@ for src in site_batch batch_pr; do
     ! grep -q 'fetch> want' "$T/p1.$src" 2>/dev/null || { echo "LAND_TREE=1 fetched"; exit 1; }
     ! LAND_TREE=1 SITE_TREE_TRIES=1 with_files "$m5" 1 > /dev/null 2>&1 || { echo "a tree with a blob that is nowhere"; exit 1; }
     t2=$(GIT_TRACE_PACKET=$T/p2.$src with_files "$m5" 0) || { echo "no tree without LAND_TREE"; exit 1; }
-    grep -q 'fetch> want' "$T/p2.$src" || { echo "without LAND_TREE: main's files not fetched"; exit 1; }
+    if [[ $src == site_batch ]]; then ! grep -q 'fetch> want' "$T/p2.$src" 2>/dev/null || { echo "a check's tree fetched main's files"; exit 1; }
+    else grep -q 'fetch> want' "$T/p2.$src" || { echo "without LAND_TREE: main's files not fetched"; exit 1; }; fi
     [[ $t1 == "$t2" ]] || { echo "trees differ: $t1 $t2"; exit 1; }
   ) > "$T/o5b" 2>&1 || fail "5b: $src: $(tail -3 "$T/o5b")"
 done
@@ -233,7 +259,7 @@ WS=$T/w5; unset BATCH_MAIN_REF; main_tips
 [[ ${MAIN_TIPS[*]} == --negotiation-tip=HEAD ]] || fail "5b: tips without refs/batch/main: ${MAIN_TIPS[*]}"
 git -C "$WS" update-ref refs/batch/main "$m5"; main_tips
 [[ ${MAIN_TIPS[*]} == "--negotiation-tip=refs/batch/main --negotiation-tip=HEAD" ]] || fail "5b: tips: ${MAIN_TIPS[*]}"
-grep -c 'fetch -q --no-tags "${MAIN_TIPS\[@\]}" origin' "$here/tools/site_batch.sh" "$here/tools/batch_pr.sh" | cut -d: -f2 | tr '\n' ' ' | grep -qx '3 2 ' || fail "5b: a landing's fetch of main without main_tips"
+grep -cE 'fetch -q --no-tags (--refmap= )?"\$\{MAIN_TIPS\[@\]\}" origin' "$here/tools/site_batch.sh" "$here/tools/batch_pr.sh" | cut -d: -f2 | tr '\n' ' ' | grep -qx '3 2 ' || fail "5b: a landing's fetch of main without main_tips"
 
 # 6. The heads not listed: the batches that may hold the caller's files read by name (tests/test_open_map_named.sh)
 bash "$here/tests/test_open_map_named.sh" || fail "6: tests/test_open_map_named.sh"

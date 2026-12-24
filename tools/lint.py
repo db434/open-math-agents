@@ -326,6 +326,23 @@ if _physics.is_dir():
         if isinstance(_ph, dict) and _ph.get("verify") == "lean" and _ph.get("id", _f.stem) == _f.stem:
             EXTRA.add(_f.stem)
 
+# Computer-science problems answered by a Lean proof take the same path. data/cs_lean.json is their permanent record
+# (scripts/cs_lean.mjs): an id stays in it when the problem leaves the list, so work begun before is still judged. The ids
+# count once "open" is true; a "twins" id is a problem the catalogue already has under another id.
+def cs_lean_ids(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            record = json.load(stream)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(record, dict) or record.get("open") is not True or not isinstance(record.get("problems"), dict):
+        return set()
+    twins = record.get("twins")
+    return {i for i in record["problems"] if re.fullmatch(r"[a-z0-9][a-z0-9-]{4,70}", i)} - set(twins if isinstance(twins, dict) else ())
+
+
+EXTRA.update(cs_lean_ids(_data_dir / "cs_lean.json"))
+
 STEP_RE = re.compile(r"^(.+)\.R(\d{1,2})\.H([1-4])$")
 
 
@@ -718,7 +735,24 @@ def strip_comments(s):
         if what and what not in said:
             said.add(what)
             errors.append(f"{what} (line {s.count(chr(10), 0, pos) + 1})")
-    return "".join(s[a:b] for a, b in spans)
+    # A comment separates the words around it, as for Lean.
+    return "".join((" " if i and spans[i - 1][1] < a < b and not s[spans[i - 1][1] - 1].isspace() and not s[a].isspace() else "") + s[a:b]
+                   for i, (a, b) in enumerate(spans))
+
+
+_SUB = "\u2080-\u2089\u2090-\u209c\u1d62-\u1d6a\u2c7c"
+_WORDS = re.compile(r"('(?:\\[^\n][0-9a-fA-F]{0,4}|[^\\'\n])')|([^\W\d" + _SUB + r"][\w'!?]*)|([" + _SUB + r"]+)"
+                    r"|(0[xX][0-9a-fA-F_]*|0[bB][01_]*|0[oO][0-7_]*|[0-9][0-9_]*(?:[eE][+-]?[0-9][0-9_]*)?)")
+# Mathlib tokens made of a symbol and letters (\u2192o, \u2243g, \u2218L, [MOD): what follows them is a new word for Lean.
+_GLUED = re.compile(r"([→≃↪≺≼∘][+*⋆₀]{0,3}[A-Za-z]{1,3}?|\[[SZP]?MOD)(?=sorry|admit|unsafe|by_elab|native_decide|run_|dbg|reduceBool|reduceNat|ofReduce|trustCompiler|Lean\.|Elab\.)")
+
+
+def split_tokens(code):
+    """code with a space where Lean ends a token inside what \\w reads as one word: after a number (2x), a character
+    literal, a subscript that ends a symbol (\u2192\u2080x), a symbol with letters (\u2192ox), and around a letter or digit that Lean
+    takes in no identifier (a superscript)."""
+    out = "".join(" " if c > "\x7f" and c.isalnum() and not _lean_id_rest(c) else c for c in code)
+    return _WORDS.sub(lambda m: m[0] if m[2] else m[0] + " ", _GLUED.sub(r"\1 ", out))
 
 
 def hypotheses(code):
@@ -866,8 +900,9 @@ def shared_rules(code, ftype):
     ]
     if ftype == "statement":
         BANNED = [b for b in BANNED if b != r"\bsorry\b"]
+    split = split_tokens(code)
     for pat in BANNED:
-        m = re.search(pat, code)
+        m = re.search(pat, code) or re.search(pat, split)
         if m:
             errors.append(f"forbidden: {m.group(0)!r}")
 
@@ -875,7 +910,7 @@ def shared_rules(code, ftype):
         if m.group(1).strip() not in ("simp", "local simp"):
             errors.append(f"attribute @[{m.group(1)}] not allowed (only @[simp], @[local simp])")
 
-    for m in re.finditer(r"\bset_option\b(\s+([\w.]+)\s+(\S+)(\s+in\b)?)?", code):
+    for m in re.finditer(r"\bset_option\b(\s+([\w.]+)\s+(\S+)(\s+in\b)?)?", split):
         name, val, has_in = m.group(2) or "", m.group(3) or "", m.group(4)
         if name not in ("maxHeartbeats", "maxRecDepth", "synthInstance.maxHeartbeats", "synthInstance.maxSize") or not val.isdigit() or not has_in:
             errors.append(f"set_option {name} {val} not allowed (only numeric maxHeartbeats/maxRecDepth/synthInstance.* with `in`)")
@@ -1044,7 +1079,7 @@ for l in lines:
 
 if target.get("decl"):
     d = re.escape(target["decl"])
-    if re.search(r"(?<![\w.])" + d + r"(?![\w.])", re.sub(r"type_of%\s*@" + d, "", code)):
+    if any(re.search(r"(?<![\w.])" + d + r"(?![\w.])", re.sub(r"type_of%\s*@" + d, "", c)) for c in (code, split_tokens(code))):
         errors.append(f"the file must not use the upstream declaration {target['decl']} itself")
 
 # ---- per kind ----------------------------------------------------------------------------------
@@ -1122,9 +1157,9 @@ elif ftype == "statement":
         # 12 Dec: oeis-a201268 (main: ∀ n, 1 ≤ n → True) was merged and proved by `trivial`
         errors.append("the statement of main concludes True: state the actual problem")
     errors.extend(vacuity_issues(code))
-    if len(re.findall(r"\bsorry\b", code)) != 1:
+    if len(re.findall(r"\bsorry\b", split_tokens(code))) != 1:
         errors.append("exactly one sorry is allowed: the body of main (definitions must be complete)")
-    if re.search(r"\b(theorem|lemma)\s+(?!main\b)\S+", code):
+    if re.search(r"\b(theorem|lemma)\s+(?!main\b)\S+", split_tokens(code)):
         errors.append("only `theorem main` may be declared as a theorem (put no proofs in a statement file)")
     theorem = f"{ns}.main"
     out["module"] = f"OMAStatements.{ssan(pid)}"

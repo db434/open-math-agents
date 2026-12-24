@@ -128,6 +128,31 @@ jq -e 'select(.seq == 2 and .credit == "held" and (.due | length > 0))' "$MOCK_S
   jq -e 'select(.seq == 1 and .credit == "ok")' "$MOCK_SITE/credits.log" > /dev/null || fail "credit states: $(cat "$MOCK_SITE/credits.log")"
 tip2=$tip
 
+# 2a. (22 Dec, run 51136812018) The claim's first read of main: refused twice by GitHub (429), then given: the claim goes on
+# (3 tries, SITE_MAIN_RETRY_SECONDS times the try apart), where it was given up at the first refusal; and another fetch
+# of this checkout holding refs/remotes/origin/main never makes it fail (only the claim's own ref is written). Refused
+# every time: exit 1, nothing claimed.
+mkdir -p "$fx/mainbin"; REAL2A=$(command -v git)
+cat > "$fx/mainbin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" fetch "*"+refs/heads/main:refs/batch/main "* ]]; then
+  echo "\$*" >> "$fx/mainfetches"; n=\$(cat "$fx/mainrefused")
+  if (( n > 0 )); then echo \$(( n - 1 )) > "$fx/mainrefused"; echo "fatal: unable to access 'x': The requested URL returned error: 429" >&2; exit 128; fi
+fi
+exec $REAL2A "\$@"
+EOF
+chmod +x "$fx/mainbin/git"
+setup; echo 2 > "$fx/mainrefused"; : > "$fx/mainfetches"; echo "6 proofs/s2.lean bob proof-of-s2" | claim
+mkdir -p "$fx/ws/.git/refs/remotes/origin"; : > "$fx/ws/.git/refs/remotes/origin/main.lock"
+PATH="$fx/mainbin:$PATH" SITE_MAIN_RETRY_SECONDS=0 run || fail "2a: main refused twice: $(tail -5 "$fx/err")"
+rm -f "$fx/ws/.git/refs/remotes/origin/main.lock"
+[[ $(reported 6) == landed* ]] || fail "2a: not landed: $(reported 6) $(tail -5 "$fx/err")"
+! grep -v -e '--refmap=' "$fx/mainfetches" || fail "2a: a fetch of main that also writes refs/remotes/origin/main"
+setup; echo 99 > "$fx/mainrefused"; : > "$fx/mainfetches"; echo "7 proofs/s2.lean bob proof-of-s2" | claim
+! PATH="$fx/mainbin:$PATH" SITE_MAIN_RETRY_SECONDS=0 run || fail "2a: main never read, and the run went on"
+[[ $(grep -c . "$fx/mainfetches") == 3 ]] && grep -q "cannot fetch main" "$fx/err" && ! grep -q '"action": "claim"' "$MOCK_SITE/requests.log" 2>/dev/null ||
+  fail "2a: $(grep -c . "$fx/mainfetches") tries, want 3, nothing claimed: $(tail -3 "$fx/err")"
+
 # 3. Filing order: an earlier open pull request from another author, or an earlier open batch, goes first.
 setup
 mkdir -p "$fx/b60"; git clone -q "file://$fx/origin.git" "$fx/b60/c"
@@ -553,7 +578,7 @@ claim <<'EOF'
 46 statements/g1.lean gina g1
 EOF
 s3i=$(date +%s)
-PATH="$fx/slow:$PATH" run_stalled_heads $'list 30 124\nretry 10\n93 20 124' || fail "heads deadline: $(tail -5 "$fx/err")"
+PATH="$fx/slow:$PATH" run_stalled_heads $'list 30 124\n93 30 124' || fail "heads deadline: $(tail -5 "$fx/err")"
 (( $(date +%s) - s3i <= 124 )) || fail "heads deadline: the claim took $(( $(date +%s) - s3i )) s with two 2 s stalls"
 [[ $(reported 45) == "defer an open batch from another author opened before this file was received (#93) could not be read yet"* ]] ||
   fail "heads deadline: the receipt of a file an unread batch lists went ahead: $(reported 45)"
@@ -670,7 +695,10 @@ make_kept_heads() {
   git -C "$fx/b87" merge -q -m "merge A1" "$a1" && git -C "$fx/b87" push -q origin "HEAD:refs/pull/87/head"
   # #89 has no kept entry and its head sorts after every other (the check must not stop at a head without an entry)
   rm -rf "$fx/b89"; git clone -q "file://$fx/origin.git" "$fx/b89"; echo "batch 89" > "$fx/b89/statements/k89.lean"; git -C "$fx/b89" add -A
-  git -C "$fx/b89" commit -qm "b89 85"
+  # (its message is tried until its id sorts last: the other ids change with main and the time)
+  local k top; top=$(for n in 84 85 86 87; do git --git-dir="$fx/origin.git" rev-parse "refs/pull/$n/head"; done | cat - <(echo "$a1") | sort | tail -1)
+  git -C "$fx/b89" commit -qm "b89 0"
+  for (( k = 1; k < 2000; k++ )); do [[ $(git -C "$fx/b89" rev-parse HEAD) > $top ]] && break; git -C "$fx/b89" commit -q --amend -m "b89 $k"; done
   git -C "$fx/b89" push -q origin "HEAD:refs/pull/89/head"
 }
 make_kept_heads
@@ -1195,6 +1223,33 @@ for s in 3 4 5; do [[ $(reported $s) == landed* ]] || fail "refused before: rece
 (( $(git --git-dir="$fx/origin.git" rev-list --count "$main0..main") == 1 )) || fail "refused before: the others did not land in one push"
 jq -e 'select(.seq == 1 and .keep == "count")' "$MOCK_SITE/reports.log" > /dev/null || fail "refused before: the refused file: $(reported 1)"
 [[ $(reported 2) == "defer its statements/m1.lean waits" ]] || fail "refused before: its proof: $(reported 2)"
+# The same with .github/site-kept-group on main ("1"): the files kept before go in ONE push after the others; when it is
+# refused it is split as any group: the innocent ones land, the refused file alone is counted. Without the file, or with
+# anything else in it, each alone, as before
+kept_claim() {   # 1 POISON or not ($1), 2-4 kept before; 5, 6 fresh
+  claim <<EOF
+1 statements/k1.lean mallory $1
+2 statements/k2.lean alice k2
+3 statements/k3.lean bob k3
+4 statements/k4.lean carol k4
+5 statements/n1.lean dave n1
+6 statements/n2.lean erin n2
+EOF
+  jq '(.[] | select(.seq <= 4)) |= . + {refused: 1}' "$MOCK_SITE/claim.json" > "$fx/c.json" && mv "$fx/c.json" "$MOCK_SITE/claim.json"
+}
+kept_switch() { mkdir -p "$fx/seed/.github"; printf "$1" > "$fx/seed/.github/site-kept-group"; git -C "$fx/seed" add -A; git -C "$fx/seed" commit -qm switch; git -C "$fx/seed" push -q "file://$fx/origin.git" main; main1=$(git --git-dir="$fx/origin.git" rev-parse main); }
+sizes() { git --git-dir="$fx/origin.git" log --reverse --format=%s "$main1..main" | awk '/^\[site\]/ { print $2 }' | xargs; }
+setup; kept_switch '1\n'; kept_claim k1; run || fail "kept group: $(tail -5 "$fx/err")"
+[[ $(sizes) == "2 4" ]] || fail "kept group: files a push [$(sizes)], want [2 4]: $(tail -5 "$fx/err")"
+for s in 1 2 3 4 5 6; do [[ $(reported $s) == landed* ]] || fail "kept group: receipt $s: $(reported $s)"; done
+for v in '0\n' '1' '1\n\n'; do
+  setup; kept_switch "$v"; kept_claim k1; run || fail "kept group [$v]: $(tail -5 "$fx/err")"
+  [[ $(sizes) == "2 1 1 1 1" ]] || fail "kept group [$v]: files a push [$(sizes)], want each alone"
+done
+setup; poison_hook; kept_switch '1\n'; kept_claim POISON-1; run || fail "kept group, one refused: $(tail -5 "$fx/err")"
+for s in 2 3 4 5 6; do [[ $(reported $s) == landed* ]] || fail "kept group, one refused: receipt $s: $(reported $s)"; done
+[[ $(sizes) == 2* ]] && jq -e 'select(.seq == 1 and .keep == "count")' "$MOCK_SITE/reports.log" > /dev/null || fail "kept group, one refused: [$(sizes)], $(reported 1)"
+! jq -e 'select(.seq != 1 and .keep)' "$MOCK_SITE/reports.log" > /dev/null || fail "kept group, one refused: an innocent file was kept"
 # R1 (review of series2b: P1, P2, X1, X1b). The probe's refs cannot be pushed for a lasting reason (a ruleset that only
 # allows main, restricts deletions, blocks force pushes) and a refused file is at the front of the claim: a decline is
 # never taken for an outage (no probe is needed for it), so the claim is split, the innocent files land and the refused
@@ -1698,10 +1753,15 @@ git -C "$d/c" add -A && git -C "$d/c" commit -qm "s2 proof" && git -C "$d/c" pus
 printf '%s' "short" > "$d/c/proofs/s2.lean"; git -C "$d/c" commit -qam "[site]" && git -C "$d/c" push -q origin main
 c8=$(git -C "$d/c" rev-parse HEAD); rm -rf "$d"
 rm -rf "$fx/ws"; GIT_NO_LAZY_FETCH=0 git clone -q --filter=tree:0 --no-checkout "file://$fx/origin.git" "$fx/ws" 2>/dev/null
+# Git 2.43 otherwise tries to read the absent tree for submodules during the initial fetch.
+git -C "$fx/ws" config fetch.recurseSubmodules false || fail "tree-less sweep: cannot configure fixture"
 jq -n --arg c "$c8" '[{seq: 9, path: "proofs/s2.lean", landedSha: $c}]' > "$MOCK_SITE/owed.json"
 GIT_NO_LAZY_FETCH=1 run --sweep || fail "tree-less sweep: $(tail -5 "$fx/err")"
-jq -e 'select(.seq == 9 and .credit == "owed")' "$MOCK_SITE/credits.log" > /dev/null && ! jq -e 'select(.receipt == 9)' "$MOCK_SITE/verdicts.log" > /dev/null 2>&1 ||
-  fail "tree-less sweep: the credit was sent although whether it replaced a file is unknown: $(cat "$MOCK_SITE/credits.log" "$MOCK_SITE/verdicts.log" 2>/dev/null)"
+grep -qF "receipt 9: whether proofs/s2.lean replaced a file could not be read" "$fx/err" ||
+  fail "tree-less sweep: did not reach the missing-tree check: $(tail -5 "$fx/err")"
+jq -se 'length == 1 and .[0].seq == 9 and .[0].credit == "owed"' "$MOCK_SITE/credits.log" > /dev/null &&
+  [[ ! -s "$MOCK_SITE/verdicts.log" ]] ||
+  fail "tree-less sweep: expected only receipt 9 owed and no verdict: $(cat "$MOCK_SITE/credits.log" "$MOCK_SITE/verdicts.log" 2>/dev/null)"
 
 # 12. The sweep: a landing commit not on main is put back two hours (owed), not left first in line for every sweep
 # (review of landing, 5).
@@ -1947,24 +2007,36 @@ run_without_backoff() (
   sleep() {
     if [[ ${FUNCNAME[1]:-} != queue_api ]]; then command sleep "$@"; return; fi
     (( ++TEST_QUEUE_PAUSES <= 7 )) || { echo "too many queue retries" >&2; exit 1; }
+    case ${act:-} in renew|report) printf '[%s]' "$*" >> "$MOCK_SITE/$act-pauses" ;; esac
   }
   export -f sleep
   run
 )
 setup
 echo "181 statements/rr1.lean alice rr1" | claim; echo 8 > "$MOCK_SITE/renew503n"
+: > "$MOCK_SITE/renew-pauses"
 run_without_backoff || fail "renew 503 then 200: $(tail -5 "$fx/err")"
+# Two pauses after checking, then five in the lease-bound renewal before landing.
+pauses=$(<"$MOCK_SITE/renew-pauses")
+[[ $pauses == '[5][10][5][10][20][40][60]' ]] || fail "renew 503: expected pauses [5][10][5][10][20][40][60], got '$pauses'"
 [[ $(reported 181) == landed* ]] || fail "renew 503 then 200: the claim was not kept: $(reported 181): $(grep -E 'renew|lapse' "$fx/err" | tail -4)"
 grep -qE "the site's queue \(renew\): try [4-9] failed, HTTP 503: desk_unavailable: again in [0-9]+s \(tried until [0-9:]+Z" "$fx/err" &&
   ! grep -q "holds nothing any more" "$fx/err" || fail "renew 503 then 200: no retry past the 3 tries logged: $(grep -E 'renew' "$fx/err" | tail -4)"
 setup
 echo "182 statements/rr2.lean alice rr2" | claim; echo 409 > "$MOCK_SITE/renew_status"
+: > "$MOCK_SITE/renew-pauses"
 run_without_backoff || fail "renew 4xx: $(tail -5 "$fx/err")"
 [[ $(git --git-dir="$fx/origin.git" rev-parse main) == "$main0" ]] && grep -q "the claim holds nothing any more (its lease lapsed): nothing lands" "$fx/err" ||
   fail "renew 4xx: not lapsed: $(reported 182): $(grep -E 'renew|lapse' "$fx/err" | tail -3)"
-# (the renewal after each check phase keeps its 3 tries; the landing's, the last, stops at the 4xx: one request)
+# One check phase gets three tries. The landing renewal stops at its first 409.
 k=$(grep -c "the site's queue answered HTTP 409" "$fx/err"); n=$(jq -r 'select(.action == "renew") | .action' "$MOCK_SITE/requests.log" | grep -c .)
-(( k >= 1 && n == 3 * (k - 1) + 1 )) || fail "renew 4xx: the landing's renewal tried again after a 4xx ($n renewals sent, $k answered 409)"
+(( k == 2 && n == 4 )) || fail "renew 4xx: expected two refused renewals in four requests, got $k in $n"
+pauses=$(<"$MOCK_SITE/renew-pauses")
+# The same totals would also pass if only the landing retried.
+awk '/the site.s queue answered HTTP 409/ {exit (tries != 2)}
+     /\(renew\): try [12] of 3 failed, HTTP 409/ {tries++}' "$fx/err" ||
+  fail "renew 4xx: expected both retries before the first refusal"
+[[ $pauses == '[5][10]' ]] || fail "renew 4xx: expected pauses [5][10], got '$pauses'"
 setup
 echo "183 statements/rr3.lean alice rr3" | claim; echo 503 > "$MOCK_SITE/renew_status"
 t0=$(date +%s)
@@ -1975,10 +2047,13 @@ t1=$(date +%s)
 grep -qE "the site's queue answered HTTP 503, then none \(the bound of its tries" "$fx/err" && grep -qE "\(renew\): try [4-9] failed" "$fx/err" ||
   fail "renew 503 to the margin: $(grep -E 'renew|answered' "$fx/err" | tail -3)"
 (( t1 - t0 < 90 )) || fail "renew 503 to the margin: held $(( t1 - t0 ))s, past the lease's expiry less its margin (60 s)"
-# the report: 503 five times (past the 3 tries), then recorded
+# the report: 503 five times, with growing pauses capped at 60s, then recorded
 setup
 echo "184 statements/rr4.lean alice rr4" | claim; echo 5 > "$MOCK_SITE/report503"
+: > "$MOCK_SITE/report-pauses"
 run_without_backoff || fail "report 503 then 200: $(tail -5 "$fx/err")"
+pauses=$(<"$MOCK_SITE/report-pauses")
+[[ $pauses == '[5][10][20][40][60]' ]] || fail "report 503: expected pauses [5][10][20][40][60], got '$pauses'"
 [[ $(reported 184) == landed* ]] && ! grep -q "could not report the outcomes" "$fx/err" || fail "report 503 then 200: $(reported 184): $(grep -E 'report' "$fx/err" | tail -3)"
 
 # SITE_LAND_WAIT_MAX: a landing that waits (here a push gap) past its bound after the checks stops; the accepted file
@@ -2014,8 +2089,15 @@ rm -f "$MOCK_SITE/report503"
 # a renewal that answered "holds nothing" (lease.gone): the report is not held for the empty claim (3 tries, as before)
 setup
 echo "187 statements/rr5.lean alice rr5" | claim; touch "$MOCK_SITE/lapsed"; echo 20 > "$MOCK_SITE/report503"
-run_without_backoff; grep -q "the claim holds nothing any more" "$fx/err" && (( $(grep -c "(report): try" "$fx/err") <= 2 )) ||
+: > "$MOCK_SITE/report-pauses"
+run_without_backoff; rc=$?
+(( rc == 1 )) && grep -q "could not report the outcomes" "$fx/err" ||
+  fail "empty claim: expected a failed report after retries (exit $rc): $(tail -5 "$fx/err")"
+grep -q "the claim holds nothing any more" "$fx/err" && (( $(grep -c "(report): try" "$fx/err") <= 2 )) ||
   fail "empty claim: the report was held: $(grep -E 'report' "$fx/err" | tail -3)"
+pauses=$(<"$MOCK_SITE/report-pauses")
+jq -se '[.[] | select(.action == "report")] | length == 3' "$MOCK_SITE/requests.log" > /dev/null && [[ $pauses == '[5][10]' ]] ||
+  fail "empty claim: expected three reports with pauses [5][10], got '$pauses'"
 rm -f "$MOCK_SITE/report503"
 
 # The lane's overlap (tools/site_lane.sh SITE_LANE_OVERLAP=1): SITE_CHECKED_FILE written when the checks end;
